@@ -56,6 +56,7 @@ tools for Dungeon master; includes virtual table tool, web interface for players
 ## Запуск
 
 ```bash
+pip install -r requirements.txt
 python app.py
 ```
 
