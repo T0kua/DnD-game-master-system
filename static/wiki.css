@@ -74,3 +74,41 @@ body.wiki-mode #sheet{display:none !important}
   .topbar{flex-wrap:wrap;height:auto;padding:8px 14px;gap:6px}
   .sheet-tab{flex:1}
 }
+/* Акценты в заметках мастера: удобочитаемые броски, урон и важные правила. */
+mark.wiki-highlight,
+.wiki-highlight {
+  display:inline;
+  padding:.08em .28em;
+  border-radius:.3em;
+  background:rgba(224,191,124,.24);
+  color:#ffe2a3;
+  border:1px solid rgba(224,191,124,.38);
+  font-weight:750;
+  box-decoration-break:clone;
+  -webkit-box-decoration-break:clone;
+}
+.wiki-body u, .spell-desc u, .item-desc u, #notes-text u { text-decoration-color:#e0bf7c; text-decoration-thickness:2px; text-underline-offset:3px; }
+.wiki-body strong, .spell-desc strong, .item-desc strong, #notes-text strong { color:#fff1cf; font-weight:800; }
+.wiki-body code, .spell-desc code, .item-desc code, #notes-text code { color:#c9e4ff; background:#202a38; border:1px solid #35445a; border-radius:5px; padding:.08em .28em; }
+::selection { background:rgba(201,168,106,.55); color:#fff; }
+
+/* Удобные элементы редактора и просмотр медиа в вики игрока. */
+.wiki-search-wrap{position:sticky;top:76px;z-index:5;padding:4px 0 12px;background:var(--bg)}
+.wiki-search{
+  display:block;width:100%;min-height:44px;padding:10px 13px;
+  color:var(--text);background:var(--surface2);border:1px solid var(--border);
+  border-radius:11px;font:inherit;outline:none;
+}
+.wiki-search:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(201,168,106,.13)}
+.wiki-quote{margin:12px 0;padding:10px 14px;border-left:3px solid var(--accent);
+  background:rgba(255,255,255,.035);border-radius:0 10px 10px 0;color:var(--text)}
+.wiki-callout{border-left-color:#e0a54b;background:rgba(224,165,75,.11);color:#ffe8bd}
+.wiki-video{display:block;width:100%;max-height:65vh;background:#050609;border-radius:12px;margin:12px 0}
+.wiki-audio{display:block;width:100%;margin:12px 0}
+@media(max-width:700px){
+  #wiki-page{padding:4px 0}
+  .wiki-search-wrap{top:0;padding:6px 0 10px}
+  .wiki-back{position:sticky;top:0;z-index:6;background:var(--surface);}
+  .wiki-item{min-height:46px}
+  .wiki-table{display:block;overflow-x:auto;white-space:nowrap}
+}

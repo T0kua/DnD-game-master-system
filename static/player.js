@@ -32,7 +32,7 @@ function esc(s) {
   }[c]));
 }
 
-/* URL медиафайла — так же, как в map.js */
+/* URL медиафайла на сервере приложения. */
 function mediaUrl(path) {
   if (!path) return null;
   if (/^https?:\/\//i.test(path) || path.startsWith("/")) return path;

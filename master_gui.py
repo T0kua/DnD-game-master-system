@@ -1,15 +1,16 @@
 """Tkinter master window for the D&D table.
 
-The master and the broadcast share one *viewport* (pan + zoom), so the second
-screen and the browser projection render exactly the rectangle the master sees.
+The master map editor uses a local viewport (pan + zoom).
 Render order: map background -> media overlays -> tokens -> drawings.
 """
 
 import colorsys
 import math
 import json
+import re
 import os
 import shutil
+import hashlib
 import socket
 import uuid
 import webbrowser
@@ -17,7 +18,7 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, colorchooser, simpledialog
 
-from PIL import Image, ImageTk, ImageOps, ImageGrab
+from PIL import Image, ImageTk, ImageOps, ImageGrab, ImageSequence, ImageDraw
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 try:
@@ -64,7 +65,10 @@ _install_proficiency_fields(Character, {
     "save_proficiencies": [], "weapon_proficiencies": [],
     "ability_scores": {"СИЛ": 10, "ЛОВ": 10, "ТЕЛ": 10, "ИНТ": 10, "МДР": 10, "ХАР": 10}})
 _install_proficiency_fields(Monster, {
-    "proficiency_bonus": 2, "weapon_proficiencies": []})
+    "proficiency_bonus": 2, "weapon_proficiencies": [],
+    # Optional 5e sections; absent in legacy campaign files.
+    "bonus_actions": [], "reactions": [], "lair_actions": [],
+    "regional_effects": []})
 
 import ctypes
 try:
@@ -162,14 +166,77 @@ def grid_scrollable(widget, parent, row=0, column=0, rowspan=1):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+ACTIVE_MEDIA_DIR = None
+
+
+def campaign_dialog_initialdir():
+    """Default every file picker to the active campaign's files folder."""
+    folder = ACTIVE_MEDIA_DIR or UPLOADS_DIR
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def ask_campaign_openfilename(**kwargs):
+    kwargs.setdefault("initialdir", campaign_dialog_initialdir())
+    return filedialog.askopenfilename(**kwargs)
+
+
+def ask_campaign_openfilenames(**kwargs):
+    kwargs.setdefault("initialdir", campaign_dialog_initialdir())
+    return filedialog.askopenfilenames(**kwargs)
+
+
 def import_media(src):
-    if not src or not os.path.exists(src):
+    """Use campaign assets in place and deduplicate imported files by content."""
+    if not src or not os.path.isfile(src):
         return None
-    base, ext = os.path.splitext(os.path.basename(src))
-    name = "%s-%s%s" % (base[:40], uuid.uuid4().hex[:6], ext)
-    dest = os.path.join(UPLOADS_DIR, name)
+    dest_dir = os.path.abspath(ACTIVE_MEDIA_DIR or UPLOADS_DIR)
+    os.makedirs(dest_dir, exist_ok=True)
+    src_abs = os.path.abspath(src)
+    dest_abs = os.path.abspath(dest_dir)
+
+    # Do not copy a file that already lives anywhere inside this campaign folder.
+    # Compare normalized absolute paths (not only realpaths) so in-folder links
+    # and Windows case-insensitive paths are handled sensibly.
     try:
-        shutil.copy2(src, dest)
+        src_norm = os.path.normcase(src_abs)
+        dest_norm = os.path.normcase(dest_abs)
+        if os.path.commonpath([src_norm, dest_norm]) == dest_norm:
+            return os.path.relpath(src_abs, dest_abs).replace(os.sep, "/")
+    except (ValueError, OSError):
+        pass
+
+    try:
+        size = os.path.getsize(src_abs)
+        digest = hashlib.sha256()
+        with open(src_abs, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        source_hash = digest.digest()
+        # Also deduplicate against nested attachments, not only root-level files.
+        for folder, _dirs, files in os.walk(dest_abs):
+            for existing in files:
+                candidate = os.path.join(folder, existing)
+                try:
+                    if os.path.getsize(candidate) != size:
+                        continue
+                    check = hashlib.sha256()
+                    with open(candidate, "rb") as f:
+                        for block in iter(lambda: f.read(1024 * 1024), b""):
+                            check.update(block)
+                    if check.digest() == source_hash:
+                        return os.path.relpath(candidate, dest_abs).replace(os.sep, "/")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    base, ext = os.path.splitext(os.path.basename(src_abs))
+    base = re.sub(r"[^\w.-]+", "_", base, flags=re.UNICODE).strip("._-") or "file"
+    name = "%s-%s%s" % (base[:40], uuid.uuid4().hex[:8], ext.lower())
+    dest = os.path.join(dest_abs, name)
+    try:
+        shutil.copy2(src_abs, dest)
         return name
     except Exception as e:  # noqa: BLE001
         messagebox.showerror("Ошибка", "Не удалось импортировать файл:\n%s" % e)
@@ -346,6 +413,7 @@ class ListEditor(ttk.LabelFrame):
         self.items = items
         self.kind = kind
         self.on_edit = on_edit
+        self.on_change = None
         self.preview = None  # Kept as an attribute for compatibility; preview UI is intentionally omitted.
         top = ttk.Frame(self)
         top.pack(fill="both", expand=True, padx=4, pady=3)
@@ -410,6 +478,8 @@ class ListEditor(ttk.LabelFrame):
             self.refresh()
             self.listbox.selection_set("end")
             self._update_preview()
+            if callable(self.on_change):
+                self.on_change()
 
     def edit(self):
         sel = self.listbox.curselection()
@@ -422,6 +492,8 @@ class ListEditor(ttk.LabelFrame):
             self.refresh()
             self.listbox.selection_set(i)
             self._update_preview()
+            if callable(self.on_change):
+                self.on_change()
 
     def remove(self):
         sel = self.listbox.curselection()
@@ -429,24 +501,32 @@ class ListEditor(ttk.LabelFrame):
             del self.items[sel[0]]
             self.refresh()
             self._update_preview()
+            if callable(self.on_change):
+                self.on_change()
 
 
 # ---------------------------------------------------------------------------
 # Character editor
 # ---------------------------------------------------------------------------
 class CharacterEditor(tk.Toplevel):
-    def __init__(self, master, character=None):
+    def __init__(self, master, character=None, save_callback=None):
         super().__init__(master)
         self.title("Лист персонажа")
         self.geometry("820x860")
         self.configure(bg=COL_BG)
         self.resizable(True, True)
         self.result = None
+        self.save_callback = save_callback
+        self._autosave_job = None
+        self._autosave_ready = False
+        self._has_changes = False
         self._char = (Character.from_dict(character.to_dict())
                       if character else Character())
         self._build()
         self._load()
-        self.bind("<Escape>", lambda e: self.destroy())
+        self._install_autosave()
+        self.bind("<Escape>", lambda e: self._close())
+        self.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build(self):
         outer = ttk.Frame(self)
@@ -634,8 +714,9 @@ class CharacterEditor(tk.Toplevel):
 
         btns = ttk.Frame(outer)
         btns.pack(fill="x", padx=8, pady=6)
-        ttk.Button(btns, text="Сохранить", command=self._ok).pack(side="left")
-        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="left", padx=6)
+        ttk.Label(btns, text="Все изменения сохраняются автоматически",
+                  foreground=COL_MUTED).pack(side="left")
+        ttk.Button(btns, text="Закрыть", command=self._close).pack(side="right")
 
     def _preview(self, listbox, preview, items, attr):
         sel = listbox.curselection()
@@ -648,7 +729,7 @@ class CharacterEditor(tk.Toplevel):
         preview.configure(state="disabled")
 
     def _pick_token(self):
-        path = filedialog.askopenfilename(
+        path = ask_campaign_openfilename(
             title="Картинка токена по умолчанию",
             filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"),
                        ("Все файлы", "*.*")])
@@ -728,24 +809,95 @@ class CharacterEditor(tk.Toplevel):
         self.notes.insert("1.0", c.notes)
 
     def _save(self):
+        """Collect editor widgets into the working Character; False on partial input."""
         c = self._char
-        c.name = self.var_name.get() or "Без имени"
-        c.player = self.var_player.get()
-        c.char_class = self.var_class.get()
-        c.level = int(self.var_level.get())
-        c.race = self.var_race.get()
-        c.ac = int(self.var_ac.get())
-        c.hp = int(self.var_hp.get())
-        c.max_hp = int(self.var_maxhp.get())
-        c.temp_hp = int(self.var_temphp.get())
-        c.token_image = self.var_token_image.get() or None
-        c.proficiency_bonus = int(self.var_prof_bonus.get())
-        c.ability_scores = {k: int(v.get()) for k, v in self.ability_score_vars.items()}
-        c.skill_proficiencies = [n for n, v in self.skill_vars.items() if v.get()]
-        c.skill_expertise = [n for n, v in self.expertise_vars.items() if v.get()]
-        c.save_proficiencies = [n for n, v in self.save_vars.items() if v.get()]
-        c.weapon_proficiencies = list(self.weapon_profs.items)
-        c.notes = self.notes.get("1.0", "end").strip()
+        try:
+            c.name = self.var_name.get() or "Без имени"
+            c.player = self.var_player.get()
+            c.char_class = self.var_class.get()
+            c.level = int(self.var_level.get())
+            c.race = self.var_race.get()
+            c.ac = int(self.var_ac.get())
+            c.hp = int(self.var_hp.get())
+            c.max_hp = int(self.var_maxhp.get())
+            c.temp_hp = int(self.var_temphp.get())
+            c.token_image = self.var_token_image.get() or None
+            c.proficiency_bonus = int(self.var_prof_bonus.get())
+            c.ability_scores = {k: int(v.get()) for k, v in self.ability_score_vars.items()}
+            c.skill_proficiencies = [n for n, v in self.skill_vars.items() if v.get()]
+            c.skill_expertise = [n for n, v in self.expertise_vars.items() if v.get()]
+            c.save_proficiencies = [n for n, v in self.save_vars.items() if v.get()]
+            c.weapon_proficiencies = list(self.weapon_profs.items)
+            c.notes = self.notes.get("1.0", "end-1c").strip()
+        except (ValueError, tk.TclError, TypeError):
+            return False
+        return True
+
+    def _install_autosave(self):
+        variables = [self.var_name, self.var_player, self.var_class,
+                     self.var_level, self.var_race, self.var_ac, self.var_hp,
+                     self.var_maxhp, self.var_temphp, self.var_token_image,
+                     self.var_prof_bonus]
+        variables.extend(self.ability_score_vars.values())
+        variables.extend(self.skill_vars.values())
+        variables.extend(self.expertise_vars.values())
+        variables.extend(self.save_vars.values())
+        for var in variables:
+            var.trace_add("write", self._schedule_autosave)
+        self.notes.bind("<KeyRelease>", self._schedule_autosave, add="+")
+        self.notes.bind("<<Paste>>", self._schedule_autosave, add="+")
+        self.notes.bind("<<Cut>>", self._schedule_autosave, add="+")
+        self.weapon_profs.on_change = self._schedule_autosave
+        self._autosave_ready = True
+
+    def _schedule_autosave(self, *_):
+        if not self._autosave_ready:
+            return
+        self._has_changes = True
+        if self._autosave_job is not None:
+            try:
+                self.after_cancel(self._autosave_job)
+            except tk.TclError:
+                pass
+        try:
+            self._autosave_job = self.after(350, self._auto_save)
+        except tk.TclError:
+            self._autosave_job = None
+
+    def _auto_save(self):
+        self._autosave_job = None
+        try:
+            if not self.winfo_exists() or not self._has_changes or not self._save():
+                return False
+            self.result = Character.from_dict(self._char.to_dict())
+            if callable(self.save_callback):
+                self.save_callback(Character.from_dict(self._char.to_dict()))
+            self._has_changes = False
+            return True
+        except tk.TclError:
+            return False
+
+    def _close(self):
+        if self._autosave_job is not None:
+            try:
+                self.after_cancel(self._autosave_job)
+            except tk.TclError:
+                pass
+            self._autosave_job = None
+        # Make one final synchronous save on close. If a numeric field is
+        # temporarily empty/invalid, keep the editor open rather than losing it.
+        if self._has_changes:
+            if not self._save():
+                messagebox.showwarning(
+                    "Автосохранение",
+                    "Не удалось сохранить: проверь числовые поля. Исправь значение, и изменения сохранятся автоматически.",
+                    parent=self)
+                return
+            self.result = Character.from_dict(self._char.to_dict())
+            if callable(self.save_callback):
+                self.save_callback(Character.from_dict(self._char.to_dict()))
+            self._has_changes = False
+        self.destroy()
 
     # abilities
     def _ability_editor(self, ability=None):
@@ -779,6 +931,7 @@ class CharacterEditor(tk.Toplevel):
         if a:
             self._char.abilities.append(a)
             self.ability_list.insert("end", "%s — %s" % (a.name, a.source))
+            self._schedule_autosave()
 
     def _edit_ability(self):
         sel = self.ability_list.curselection()
@@ -790,6 +943,7 @@ class CharacterEditor(tk.Toplevel):
             self._char.abilities[i] = a
             self.ability_list.delete(i)
             self.ability_list.insert(i, "%s — %s" % (a.name, a.source))
+            self._schedule_autosave()
 
     def _del_ability(self):
         sel = self.ability_list.curselection()
@@ -797,6 +951,7 @@ class CharacterEditor(tk.Toplevel):
             i = sel[0]
             del self._char.abilities[i]
             self.ability_list.delete(i)
+            self._schedule_autosave()
 
     # resources
     def _resource_editor(self, res=None):
@@ -831,6 +986,7 @@ class CharacterEditor(tk.Toplevel):
         if r:
             self._char.resources.append(r)
             self.res_list.insert("end", "%s: %d/%d" % (r.label, r.max - r.used, r.max))
+            self._schedule_autosave()
 
     def _edit_resource(self):
         sel = self.res_list.curselection()
@@ -842,6 +998,7 @@ class CharacterEditor(tk.Toplevel):
             self._char.resources[i] = r
             self.res_list.delete(i)
             self.res_list.insert(i, "%s: %d/%d" % (r.label, r.max - r.used, r.max))
+            self._schedule_autosave()
 
     def _del_resource(self):
         sel = self.res_list.curselection()
@@ -849,6 +1006,7 @@ class CharacterEditor(tk.Toplevel):
             i = sel[0]
             del self._char.resources[i]
             self.res_list.delete(i)
+            self._schedule_autosave()
 
     # items
     def _item_editor(self, item=None):
@@ -883,6 +1041,7 @@ class CharacterEditor(tk.Toplevel):
         if it:
             self._char.inventory.append(it)
             self.inv_list.insert("end", "%s ×%d" % (it.name, it.qty))
+            self._schedule_autosave()
 
     def _edit_item(self):
         sel = self.inv_list.curselection()
@@ -894,6 +1053,7 @@ class CharacterEditor(tk.Toplevel):
             self._char.inventory[i] = it
             self.inv_list.delete(i)
             self.inv_list.insert(i, "%s ×%d" % (it.name, it.qty))
+            self._schedule_autosave()
 
     def _del_item(self):
         sel = self.inv_list.curselection()
@@ -901,22 +1061,25 @@ class CharacterEditor(tk.Toplevel):
             i = sel[0]
             del self._char.inventory[i]
             self.inv_list.delete(i)
+            self._schedule_autosave()
 
     def _ok(self):
-        self._save()
-        self.result = self._char
-        self.destroy()
+        self._close()
 
 
 # ---------------------------------------------------------------------------
 # Monster editor
 # ---------------------------------------------------------------------------
 class MonsterEditor(tk.Toplevel):
+    """Compact, tabbed monster builder with an optional quick attack composer."""
+
     def __init__(self, master, monster=None):
         super().__init__(master)
-        self.title("Статблок монстра")
-        self.geometry("760x820")
+        self.title("Конструктор монстра")
+        self.geometry("920x760")
+        self.minsize(760, 620)
         self.configure(bg=COL_BG)
+        self.resizable(True, True)
         self.result = None
         self._mon = Monster.from_dict(monster.to_dict()) if monster else Monster()
         self._build()
@@ -924,113 +1087,171 @@ class MonsterEditor(tk.Toplevel):
         self.bind("<Escape>", lambda e: self.destroy())
 
     def _build(self):
-        outer = ttk.Frame(self)
-        outer.pack(fill="both", expand=True)
-        body = ScrollFrame(outer)
-        body.pack(fill="both", expand=True)
-        f = body.inner
-        pad = {"padx": 4, "pady": 3}
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True, padx=8, pady=(8, 2))
+        self.pages = {}
+        for key, label in (("profile", "Профиль"),
+                           ("defense", "Защита и навыки"),
+                           ("actions", "Особенности и действия"),
+                           ("notes", "Заметки")):
+            page = ttk.Frame(notebook, padding=8)
+            notebook.add(page, text=label)
+            self.pages[key] = page
 
-        self.v_name = tk.StringVar(); self.v_type = tk.StringVar()
-        self.v_size = tk.StringVar(value="Средний"); self.v_align = tk.StringVar()
-        self.v_ac = tk.IntVar(value=10); self.v_hp = tk.IntVar(value=10)
-        self.v_hpdice = tk.StringVar(); self.v_speed = tk.StringVar()
-        self.v_cr = tk.StringVar(); self.v_token_image = tk.StringVar()
+        self._build_profile(self.pages["profile"])
+        self._build_defense(self.pages["defense"])
+        self._build_actions(self.pages["actions"])
 
-        gridf = ttk.Frame(f)
-        gridf.pack(fill="x", padx=8, pady=(8, 0))
-        ttk.Label(gridf, text="Имя").grid(row=0, column=0, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_name, width=26).grid(row=0, column=1, **pad)
-        ttk.Label(gridf, text="Тип").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_type, width=26).grid(row=1, column=1, **pad)
-        ttk.Label(gridf, text="Размер").grid(row=0, column=2, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_size, width=18).grid(row=0, column=3, **pad)
-        ttk.Label(gridf, text="Мировоззрение").grid(row=1, column=2, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_align, width=18).grid(row=1, column=3, **pad)
-        ttk.Label(gridf, text="КД").grid(row=2, column=0, sticky="e", **pad)
-        ttk.Spinbox(gridf, from_=0, to=40, textvariable=self.v_ac,
-                    width=6).grid(row=2, column=1, sticky="w", **pad)
-        ttk.Label(gridf, text="ХП").grid(row=2, column=2, sticky="e", **pad)
-        ttk.Spinbox(gridf, from_=0, to=9999, textvariable=self.v_hp,
-                    width=6).grid(row=2, column=3, sticky="w", **pad)
-        ttk.Label(gridf, text="Кости ХП").grid(row=3, column=0, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_hpdice, width=12).grid(row=3, column=1, sticky="w", **pad)
-        ttk.Label(gridf, text="Скорость").grid(row=3, column=2, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_speed, width=16).grid(row=3, column=3, sticky="w", **pad)
-        ttk.Label(gridf, text="Опасность").grid(row=4, column=0, sticky="e", **pad)
-        ttk.Entry(gridf, textvariable=self.v_cr, width=12).grid(row=4, column=1, sticky="w", **pad)
-        ttk.Label(gridf, text="Бонус мастерства").grid(row=5, column=0, sticky="e", **pad)
+        self.notes = tk.Text(self.pages["notes"], wrap="word", undo=True,
+                             padx=8, pady=8)
+        style_text(self.notes)
+        self.notes.pack(fill="both", expand=True)
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=8, pady=8)
+        ttk.Label(buttons, text="Основные поля — на первой вкладке; остальное не обязательно.",
+                  foreground=COL_MUTED).pack(side="left")
+        ttk.Button(buttons, text="Отмена", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="Сохранить монстра", command=self._ok).pack(side="right")
+
+    def _build_profile(self, parent):
+        scroll = ScrollFrame(parent)
+        scroll.pack(fill="both", expand=True)
+        f = scroll.inner
+        f.columnconfigure(1, weight=1)
+        f.columnconfigure(3, weight=1)
+        self.v_name = tk.StringVar()
+        self.v_type = tk.StringVar()
+        self.v_size = tk.StringVar(value="Средний")
+        self.v_align = tk.StringVar()
+        self.v_ac = tk.IntVar(value=10)
+        self.v_hp = tk.IntVar(value=10)
+        self.v_hpdice = tk.StringVar()
+        self.v_speed = tk.StringVar(value="30 фт.")
+        self.v_cr = tk.StringVar()
+        self.v_token_image = tk.StringVar()
         self.v_prof_bonus = tk.IntVar(value=2)
-        ttk.Spinbox(gridf, from_=0, to=12, textvariable=self.v_prof_bonus,
-                    width=6).grid(row=5, column=1, sticky="w", **pad)
-        ttk.Label(gridf, text="Токен").grid(row=4, column=2, sticky="e", **pad)
-        tf = ttk.Frame(gridf)
-        tf.grid(row=4, column=3, sticky="w", **pad)
-        ttk.Entry(tf, textvariable=self.v_token_image, width=12).pack(side="left")
-        ttk.Button(tf, text="…", width=2, command=self._pick_token).pack(side="left", padx=2)
 
-        ttk.Label(f, text="Характеристики").pack(anchor="w", padx=8, pady=(8, 2))
-        st = ttk.Frame(f)
-        st.pack(fill="x", padx=8)
+        identity = ttk.LabelFrame(f, text="Кто это?")
+        identity.pack(fill="x", pady=(0, 8))
+        identity.columnconfigure(1, weight=1)
+        identity.columnconfigure(3, weight=1)
+        fields = [
+            ("Имя", self.v_name, 0, 0), ("Вид / тип", self.v_type, 0, 2),
+            ("Размер", self.v_size, 1, 0), ("Мировоззрение", self.v_align, 1, 2),
+        ]
+        for label, var, row, col in fields:
+            ttk.Label(identity, text=label).grid(row=row, column=col, sticky="e", padx=6, pady=5)
+            if label == "Размер":
+                field = ttk.Combobox(identity, textvariable=var,
+                    values=["Крошечный", "Маленький", "Средний", "Большой", "Огромный", "Гигантский"],
+                    width=18)
+            else:
+                field = ttk.Entry(identity, textvariable=var)
+            field.grid(row=row, column=col + 1, sticky="ew", padx=6, pady=5)
+
+        combat = ttk.LabelFrame(f, text="Боевые показатели")
+        combat.pack(fill="x", pady=(0, 8))
+        combat.columnconfigure(1, weight=1)
+        combat.columnconfigure(3, weight=1)
+        combat_fields = [
+            ("Класс доспеха", self.v_ac, 0, 0, "spin", 0, 40),
+            ("Хиты", self.v_hp, 0, 2, "spin", 0, 9999),
+            ("Кости хитов", self.v_hpdice, 1, 0, "entry", None, None),
+            ("Скорость", self.v_speed, 1, 2, "entry", None, None),
+            ("Опасность (ПО)", self.v_cr, 2, 0, "entry", None, None),
+            ("Бонус мастерства", self.v_prof_bonus, 2, 2, "spin", 0, 12),
+        ]
+        for label, var, row, col, kind, low, high in combat_fields:
+            ttk.Label(combat, text=label).grid(row=row, column=col, sticky="e", padx=6, pady=5)
+            if kind == "spin":
+                field = ttk.Spinbox(combat, from_=low, to=high, textvariable=var, width=9)
+            else:
+                field = ttk.Entry(combat, textvariable=var)
+            field.grid(row=row, column=col + 1, sticky="ew", padx=6, pady=5)
+
+        portrait = ttk.LabelFrame(f, text="Портрет токена")
+        portrait.pack(fill="x", pady=(0, 8))
+        ttk.Entry(portrait, textvariable=self.v_token_image).pack(
+            side="left", fill="x", expand=True, padx=6, pady=6)
+        ttk.Button(portrait, text="Выбрать файл…", command=self._pick_token).pack(
+            side="left", padx=(0, 6), pady=6)
+        ttk.Label(portrait, text="На карте портрет будет автоматически обрезан в круг.",
+                  foreground=COL_MUTED).pack(side="left", padx=6)
+
+        stats = ttk.LabelFrame(f, text="Характеристики")
+        stats.pack(fill="x", pady=(0, 8))
         self.stat_vars = {}
         self.stat_mod_labels = {}
-        for i, k in enumerate(Monster.STAT_KEYS):
-            ttk.Label(st, text=k).grid(row=0, column=i * 2, padx=4)
-            v = tk.IntVar(value=10)
-            self.stat_vars[k] = v
-            ttk.Spinbox(st, from_=1, to=30, textvariable=v,
-                        width=4, command=self._refresh_monster_mods).grid(row=1, column=i * 2, padx=4)
-            mod_label = ttk.Label(st, text="(+0)", foreground=COL_ACCENT)
-            mod_label.grid(row=1, column=i * 2 + 1, padx=(0, 4))
-            self.stat_mod_labels[k] = mod_label
-            v.trace_add("write", lambda *_: self._refresh_monster_mods())
+        full = {"СИЛ": "Сила", "ЛОВ": "Ловкость", "ТЕЛ": "Телосложение",
+                "ИНТ": "Интеллект", "МДР": "Мудрость", "ХАР": "Харизма"}
+        for i, key in enumerate(Monster.STAT_KEYS):
+            stats.columnconfigure(i, weight=1)
+            cell = ttk.Frame(stats, padding=5, relief="groove")
+            cell.grid(row=0, column=i, sticky="nsew", padx=3, pady=5)
+            ttk.Label(cell, text=full.get(key, key), foreground=COL_MUTED).pack()
+            var = tk.IntVar(value=10)
+            self.stat_vars[key] = var
+            ttk.Spinbox(cell, from_=1, to=30, textvariable=var,
+                        width=5, command=self._refresh_monster_mods).pack(pady=3)
+            mod = ttk.Label(cell, text="+0", foreground=COL_ACCENT,
+                            font=("Segoe UI", 11, "bold"))
+            mod.pack()
+            self.stat_mod_labels[key] = mod
+            var.trace_add("write", lambda *_: self._refresh_monster_mods())
 
-        # Modular lists (two columns)
-        mg = ttk.Frame(f)
-        mg.pack(fill="x", padx=8, pady=6)
-        mg.columnconfigure(0, weight=1)
-        mg.columnconfigure(1, weight=1)
-        self.le_saves = ListEditor(mg, "Спасброски", self._mon.saves, "pair")
-        self.le_skills = ListEditor(mg, "Навыки (бонусы)", self._mon.skills, "pair")
-        self.le_weapon_profs = ListEditor(f, "Владение оружием", self._mon.weapon_proficiencies,
-                                          "str", height=3)
-        self.le_weapon_profs.pack(fill="x", padx=8, pady=4)
-        self.le_vuln = ListEditor(mg, "Уязвимости", self._mon.damage_vuln)
-        self.le_res = ListEditor(mg, "Сопротивления", self._mon.damage_res)
-        self.le_imm = ListEditor(mg, "Иммунитет урона", self._mon.damage_imm)
-        self.le_cond = ListEditor(mg, "Иммунитет состояний", self._mon.cond_imm)
-        self.le_senses = ListEditor(mg, "Чувства", self._mon.senses)
-        self.le_lang = ListEditor(mg, "Языки", self._mon.languages)
-        for i, le in enumerate([self.le_saves, self.le_skills, self.le_vuln,
-                                self.le_res, self.le_imm, self.le_cond,
-                                self.le_senses, self.le_lang]):
-            le.grid(row=i // 2, column=i % 2, sticky="nsew", padx=2, pady=2)
+    def _build_defense(self, parent):
+        parent.columnconfigure(0, weight=1)
+        parent.columnconfigure(1, weight=1)
+        parent.rowconfigure(0, weight=1)
+        left = ttk.Frame(parent)
+        right = ttk.Frame(parent)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.le_saves = ListEditor(left, "Спасброски  ·  например ЛОВ +5", self._mon.saves, "pair", height=5)
+        self.le_saves.pack(fill="both", expand=True, pady=3)
+        self.le_skills = ListEditor(left, "Навыки  ·  например Скрытность +6", self._mon.skills, "pair", height=5)
+        self.le_skills.pack(fill="both", expand=True, pady=3)
+        self.le_weapon_profs = ListEditor(left, "Владение оружием", self._mon.weapon_proficiencies, "str", height=3)
+        self.le_weapon_profs.pack(fill="both", expand=True, pady=3)
+        self.le_vuln = ListEditor(right, "Уязвимости к урону", self._mon.damage_vuln, height=3)
+        self.le_vuln.pack(fill="both", expand=True, pady=3)
+        self.le_res = ListEditor(right, "Сопротивления урону", self._mon.damage_res, height=3)
+        self.le_res.pack(fill="both", expand=True, pady=3)
+        self.le_imm = ListEditor(right, "Иммунитет к урону", self._mon.damage_imm, height=3)
+        self.le_imm.pack(fill="both", expand=True, pady=3)
+        self.le_cond = ListEditor(right, "Иммунитет к состояниям", self._mon.cond_imm, height=3)
+        self.le_cond.pack(fill="both", expand=True, pady=3)
+        extras = ttk.Frame(parent)
+        extras.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+        extras.columnconfigure(0, weight=1)
+        extras.columnconfigure(1, weight=1)
+        self.le_senses = ListEditor(extras, "Чувства", self._mon.senses, height=3)
+        self.le_senses.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.le_lang = ListEditor(extras, "Языки", self._mon.languages, height=3)
+        self.le_lang.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
 
-        # Feats with description preview
-        self.le_traits = ListEditor(f, "Особенности", self._mon.traits, "feat",
-                                    on_edit=self._feat_editor, height=4)
-        self.le_traits.pack(fill="x", padx=8, pady=4)
-        self.le_actions = ListEditor(f, "Действия", self._mon.actions, "feat",
-                                     on_edit=self._feat_editor, height=4)
-        self.le_actions.pack(fill="x", padx=8, pady=4)
-        self.le_legendary = ListEditor(f, "Легендарные", self._mon.legendary,
-                                       "feat", on_edit=self._feat_editor,
-                                       height=4)
-        self.le_legendary.pack(fill="x", padx=8, pady=4)
-
-        ttk.Label(f, text="Заметки").pack(anchor="w", padx=8, pady=(6, 0))
-        self.notes = tk.Text(f, height=4, wrap="word")
-        style_text(self.notes)
-        self.notes.pack(fill="x", padx=8, pady=(0, 8))
-
-        btns = ttk.Frame(outer)
-        btns.pack(fill="x", padx=8, pady=6)
-        ttk.Button(btns, text="Сохранить", command=self._ok).pack(side="left")
-        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="left", padx=6)
+    def _build_actions(self, parent):
+        inner = ttk.Frame(parent)
+        inner.pack(fill="both", expand=True)
+        tabs = ttk.Notebook(inner)
+        tabs.pack(fill="both", expand=True)
+        self.le_traits = ListEditor(tabs, "Особенности", self._mon.traits, "feat",
+                                    on_edit=self._feat_editor, height=8)
+        self.le_actions = ListEditor(tabs, "Действия", self._mon.actions, "feat",
+                                     on_edit=self._feat_editor, height=8)
+        self.le_legendary = ListEditor(tabs, "Легендарные действия", self._mon.legendary,
+                                       "feat", on_edit=self._feat_editor, height=8)
+        tabs.add(self.le_traits, text="Особенности")
+        tabs.add(self.le_actions, text="Действия")
+        tabs.add(self.le_legendary, text="Легендарные")
+        ttk.Label(parent,
+                  text="Дважды щёлкните запись, чтобы изменить. Для атаки можно собрать описание из полей-шаблона.",
+                  foreground=COL_MUTED).pack(anchor="w", pady=(6, 0))
 
     def _pick_token(self):
-        path = filedialog.askopenfilename(
-            title="Картинка токена по умолчанию",
+        path = ask_campaign_openfilename(
+            title="Портрет монстра", parent=self,
             filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"),
                        ("Все файлы", "*.*")])
         if path:
@@ -1044,73 +1265,469 @@ class MonsterEditor(tk.Toplevel):
                 mod = (int(var.get()) - 10) // 2
             except (ValueError, tk.TclError):
                 mod = 0
-            self.stat_mod_labels[key].configure(text="(%+d)" % mod)
+            self.stat_mod_labels[key].configure(text="%+d" % mod)
 
     def _load(self):
         m = self._mon
-        self.v_name.set(m.name); self.v_type.set(m.monster_type)
-        self.v_size.set(m.size); self.v_align.set(m.alignment)
-        self.v_ac.set(m.ac); self.v_hp.set(m.hp)
-        self.v_hpdice.set(m.hp_dice); self.v_speed.set(m.speed); self.v_cr.set(m.cr)
+        self.v_name.set(m.name)
+        self.v_type.set(m.monster_type)
+        self.v_size.set(m.size)
+        self.v_align.set(m.alignment)
+        self.v_ac.set(m.ac)
+        self.v_hp.set(m.hp)
+        self.v_hpdice.set(m.hp_dice)
+        self.v_speed.set(m.speed)
+        self.v_cr.set(m.cr)
         self.v_token_image.set(m.token_image or "")
         self.v_prof_bonus.set(getattr(m, "proficiency_bonus", 2))
-        self.le_weapon_profs.items[:] = list(getattr(m, "weapon_proficiencies", []))
-        self.le_weapon_profs.refresh()
-        for k in Monster.STAT_KEYS:
-            self.stat_vars[k].set(m.stats[k])
+        for key in Monster.STAT_KEYS:
+            self.stat_vars[key].set(m.stats.get(key, 10))
         self._refresh_monster_mods()
         self.notes.insert("1.0", m.notes)
 
     def _feat_editor(self, feat):
+        feat = feat or {}
         d = tk.Toplevel(self)
-        d.title("Особенность / действие")
+        d.title("Действие / особенность")
+        d.geometry("720x560")
+        d.minsize(600, 450)
         d.configure(bg=COL_BG)
-        name = tk.StringVar(value=feat.get("name", "") if feat else "")
-        desc = tk.Text(d, height=7, width=52, wrap="word")
-        style_text(desc)
-        desc.insert("1.0", feat.get("desc", "") if feat else "")
-        ttk.Label(d, text="Название").grid(row=0, column=0, sticky="e", padx=4, pady=3)
-        ttk.Entry(d, textvariable=name, width=40).grid(row=0, column=1)
-        ttk.Label(d, text="Описание").grid(row=1, column=0, sticky="ne", padx=4, pady=3)
-        desc.grid(row=1, column=1, padx=4, pady=3)
-        out = {}
+        d.transient(self)
+        name = tk.StringVar(value=feat.get("name", ""))
+        template = tk.StringVar(value="Обычная атака")
+        bonus = tk.StringVar(value="+4")
+        distance = tk.StringVar(value="досягаемость 5 фт.")
+        damage = tk.StringVar(value="1d6+2")
+        damage_type = tk.StringVar(value="рубящего")
+        target = tk.StringVar(value="одна цель")
+        ttk.Label(d, text="Название").pack(anchor="w", padx=10, pady=(10, 2))
+        ttk.Entry(d, textvariable=name).pack(fill="x", padx=10)
 
+        quick = ttk.LabelFrame(d, text="Быстрое составление атаки")
+        quick.pack(fill="x", padx=10, pady=8)
+        row = ttk.Frame(quick); row.pack(fill="x", padx=6, pady=4)
+        ttk.Label(row, text="Тип").pack(side="left")
+        ttk.Combobox(row, textvariable=template, state="readonly", width=18,
+                     values=["Обычная атака", "Дальняя атака", "Спасбросок", "Перезарядка"]).pack(side="left", padx=5)
+        ttk.Label(row, text="Бонус").pack(side="left", padx=(8, 0))
+        ttk.Entry(row, textvariable=bonus, width=7).pack(side="left", padx=4)
+        ttk.Label(row, text="Досягаемость / дистанция").pack(side="left", padx=(8, 0))
+        ttk.Entry(row, textvariable=distance, width=23).pack(side="left", padx=4)
+        row2 = ttk.Frame(quick); row2.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(row2, text="Цель").pack(side="left")
+        ttk.Entry(row2, textvariable=target, width=18).pack(side="left", padx=5)
+        ttk.Label(row2, text="Урон").pack(side="left", padx=(8, 0))
+        ttk.Entry(row2, textvariable=damage, width=10).pack(side="left", padx=4)
+        ttk.Label(row2, text="Тип урона").pack(side="left", padx=(8, 0))
+        ttk.Entry(row2, textvariable=damage_type, width=14).pack(side="left", padx=4)
+        desc = tk.Text(d, wrap="word", undo=True, height=12, padx=8, pady=7)
+        style_text(desc)
+        desc.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        desc.insert("1.0", feat.get("desc", ""))
+
+        def insert_template():
+            mode = template.get()
+            dist = distance.get().strip()
+            tgt = target.get().strip() or "одна цель"
+            if mode in ("Обычная атака", "Дальняя атака"):
+                attack_kind = "ближнего" if mode == "Обычная атака" else "дальнего"
+                line = ("Атака оружием %s боя: %s к попаданию, %s, %s.\n"
+                        "Попадание: %s %s урона.\n") % (
+                            attack_kind, bonus.get().strip() or "+0", dist or "дистанция по выбору мастера",
+                            tgt, damage.get().strip() or "1d6", damage_type.get().strip() or "урона")
+            elif mode == "Спасбросок":
+                line = "Цель совершает спасбросок (СЛ __) по __. При провале: __. При успехе: __.\n"
+            else:
+                line = "Перезарядка 5–6. __\n"
+            desc.insert("insert", ("\n" if desc.get("1.0", "end-1c").strip() else "") + line)
+            desc.focus_set()
+
+        ttk.Button(quick, text="Вставить шаблон в описание", command=insert_template).pack(
+            anchor="e", padx=6, pady=(0, 5))
+        footer = ttk.Frame(d); footer.pack(fill="x", padx=10, pady=8)
+        out = {}
         def ok():
-            out["v"] = {"name": name.get(),
-                        "desc": desc.get("1.0", "end").strip()}
+            if not name.get().strip():
+                messagebox.showwarning("Действие", "Укажи название записи.", parent=d)
+                return
+            out["v"] = {"name": name.get().strip(),
+                        "desc": desc.get("1.0", "end-1c").strip()}
             d.destroy()
-        ttk.Button(d, text="ОК", command=ok).grid(row=2, column=1, sticky="e", pady=6)
+        ttk.Button(footer, text="Отмена", command=d.destroy).pack(side="right", padx=(5, 0))
+        ttk.Button(footer, text="Сохранить запись", command=ok).pack(side="right")
         d.grab_set()
         self.wait_window(d)
         return out.get("v")
 
     def _ok(self):
         m = self._mon
-        m.name = self.v_name.get() or "Монстр"
-        m.monster_type = self.v_type.get(); m.size = self.v_size.get()
-        m.alignment = self.v_align.get(); m.ac = int(self.v_ac.get())
-        m.hp = int(self.v_hp.get()); m.hp_dice = self.v_hpdice.get()
-        m.speed = self.v_speed.get(); m.cr = self.v_cr.get()
-        m.token_image = self.v_token_image.get() or None
-        m.proficiency_bonus = int(self.v_prof_bonus.get())
+        try:
+            m.name = self.v_name.get().strip() or "Монстр"
+            m.monster_type = self.v_type.get().strip()
+            m.size = self.v_size.get().strip() or "Средний"
+            m.alignment = self.v_align.get().strip()
+            m.ac = int(self.v_ac.get())
+            m.hp = int(self.v_hp.get())
+            m.hp_dice = self.v_hpdice.get().strip()
+            m.speed = self.v_speed.get().strip()
+            m.cr = self.v_cr.get().strip()
+            m.token_image = self.v_token_image.get().strip() or None
+            m.proficiency_bonus = int(self.v_prof_bonus.get())
+            for key in Monster.STAT_KEYS:
+                m.stats[key] = int(self.stat_vars[key].get())
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showerror("Статблок", "Проверь числовые поля: %s" % exc, parent=self)
+            return
         m.weapon_proficiencies = list(self.le_weapon_profs.items)
-        for k in Monster.STAT_KEYS:
-            m.stats[k] = int(self.stat_vars[k].get())
-        m.notes = self.notes.get("1.0", "end").strip()
+        m.notes = self.notes.get("1.0", "end-1c").strip()
         self.result = m
         self.destroy()
+
+
+class BestiaryMonsterPanel(ttk.Frame):
+    """Inline, always-readable monster editor embedded in the master side panel."""
+
+    def __init__(self, master, monster, save_callback, back_callback,
+                 map_callback=None, combat_callback=None):
+        super().__init__(master, padding=4)
+        self.monster = Monster.from_dict(monster.to_dict())
+        self.save_callback = save_callback
+        self.back_callback = back_callback
+        self.map_callback = map_callback
+        self.combat_callback = combat_callback
+        self._feat_keys = ("traits", "actions", "bonus_actions", "reactions",
+                           "legendary", "lair_actions", "regional_effects")
+        self._feat_fields = {key: [] for key in self._feat_keys}
+        self._feat_containers = {}
+        self._autosave_job = None
+        self._autosave_ready = False
+        self._build()
+        self._load()
+        self._install_autosave()
+
+    @staticmethod
+    def _pair_text(values):
+        parts = []
+        for item in values or []:
+            if isinstance(item, dict):
+                name, value = item.get("name", ""), item.get("value", "")
+                parts.append((str(name) + (" " + str(value) if value else "")).strip())
+            else:
+                parts.append(str(item))
+        return ", ".join(x for x in parts if x)
+
+    @staticmethod
+    def _str_text(values):
+        return ", ".join(str(x) for x in (values or []) if str(x).strip())
+
+    def _entry_row(self, parent, label, var, width=None):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=label, width=17, anchor="w").pack(side="left")
+        entry = ttk.Entry(row, textvariable=var)
+        if width:
+            entry.configure(width=width)
+        entry.pack(side="left", fill="x", expand=True)
+        return entry
+
+    def _build(self):
+        header = ttk.Frame(self)
+        header.pack(fill="x", pady=(0, 4))
+        ttk.Button(header, text="← К списку", command=self._back).pack(side="left")
+        ttk.Label(header, text="Автосохранение", foreground=COL_MUTED).pack(side="right")
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", pady=(0, 4))
+        if self.map_callback:
+            ttk.Button(actions, text="На карту", command=self._to_map).pack(side="left", padx=(0, 3))
+        if self.combat_callback:
+            ttk.Button(actions, text="В бой", command=self._to_combat).pack(side="left")
+
+        scroll = ScrollFrame(self)
+        scroll.pack(fill="both", expand=True)
+        self.content = scroll.inner
+
+        identity = ttk.LabelFrame(self.content, text="Монстр")
+        identity.pack(fill="x", pady=(0, 5))
+        self.v_name = tk.StringVar()
+        self.v_type = tk.StringVar()
+        self.v_size = tk.StringVar()
+        self.v_align = tk.StringVar()
+        self.v_token = tk.StringVar()
+        self._entry_row(identity, "Имя", self.v_name)
+        self._entry_row(identity, "Вид / тип", self.v_type)
+        row = ttk.Frame(identity); row.pack(fill="x", pady=2)
+        ttk.Label(row, text="Размер", width=17, anchor="w").pack(side="left")
+        ttk.Combobox(row, textvariable=self.v_size, state="readonly",
+                     values=["Крошечный", "Маленький", "Средний", "Большой", "Огромный", "Гигантский"],
+                     width=13).pack(side="left", fill="x", expand=True)
+        self._entry_row(identity, "Мировоззрение", self.v_align)
+        token_row = ttk.Frame(identity); token_row.pack(fill="x", pady=2)
+        ttk.Label(token_row, text="Портрет", width=17, anchor="w").pack(side="left")
+        ttk.Entry(token_row, textvariable=self.v_token).pack(side="left", fill="x", expand=True)
+        ttk.Button(token_row, text="…", width=3, command=self._pick_portrait).pack(side="left", padx=(3, 0))
+
+        combat = ttk.LabelFrame(self.content, text="Боевые показатели")
+        combat.pack(fill="x", pady=5)
+        self.v_ac = tk.StringVar(); self.v_hp = tk.StringVar(); self.v_hd = tk.StringVar()
+        self.v_speed = tk.StringVar(); self.v_cr = tk.StringVar(); self.v_pb = tk.StringVar()
+        values = [("КД", self.v_ac), ("Хиты", self.v_hp), ("Кости хитов", self.v_hd),
+                  ("Скорость", self.v_speed), ("ПО", self.v_cr), ("Бонус мастерства", self.v_pb)]
+        for i, (label, var) in enumerate(values):
+            row = ttk.Frame(combat); row.pack(fill="x", padx=4, pady=1)
+            ttk.Label(row, text=label, width=17, anchor="w").pack(side="left")
+            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True)
+
+        stats = ttk.LabelFrame(self.content, text="Характеристики")
+        stats.pack(fill="x", pady=5)
+        self.stat_vars = {}
+        for i, key in enumerate(Monster.STAT_KEYS):
+            row, col = divmod(i, 3)
+            cell = ttk.Frame(stats, padding=2)
+            cell.grid(row=row, column=col, sticky="ew", padx=2, pady=2)
+            stats.columnconfigure(col, weight=1)
+            ttk.Label(cell, text=key).pack(side="left")
+            var = tk.StringVar(value="10")
+            self.stat_vars[key] = var
+            ttk.Entry(cell, textvariable=var, width=4).pack(side="right")
+
+        defense = ttk.LabelFrame(self.content, text="Защита, навыки и чувства")
+        defense.pack(fill="x", pady=5)
+        self.def_vars = {}
+        defense_fields = [
+            ("Спасброски", "saves", True), ("Навыки", "skills", True),
+            ("Уязвимости", "damage_vuln", False), ("Сопротивления", "damage_res", False),
+            ("Иммунитеты к урону", "damage_imm", False),
+            ("Иммунитеты к состояниям", "cond_imm", False),
+            ("Чувства", "senses", False), ("Языки", "languages", False),
+            ("Владение оружием", "weapon_proficiencies", False),
+        ]
+        for label, key, pair in defense_fields:
+            var = tk.StringVar()
+            self.def_vars[key] = (var, pair)
+            self._entry_row(defense, label, var)
+
+        ttk.Label(self.content,
+                  text="Особенности и действия — все записи показаны сразу. Длинные описания раскрыты полностью.",
+                  foreground=COL_MUTED, wraplength=350, justify="left").pack(
+                      anchor="w", fill="x", pady=(4, 2))
+        for key, title in (("traits", "Особенности"),
+                           ("actions", "Действия"),
+                           ("bonus_actions", "Бонусные действия"),
+                           ("reactions", "Реакции"),
+                           ("legendary", "Легендарные действия"),
+                           ("lair_actions", "Действия логова"),
+                           ("regional_effects", "Региональные эффекты")):
+            self._build_feat_group(self.content, key, title)
+
+        notes_box = ttk.LabelFrame(self.content, text="Заметки")
+        notes_box.pack(fill="x", pady=5)
+        self.notes = tk.Text(notes_box, width=42, height=4, wrap="word", undo=True, padx=5, pady=4)
+        style_text(self.notes)
+        self.notes.pack(fill="x", padx=4, pady=4)
+
+
+    def _build_feat_group(self, parent, key, title):
+        group = ttk.LabelFrame(parent, text=title)
+        group.pack(fill="x", pady=5)
+        rows = ttk.Frame(group)
+        rows.pack(fill="x", padx=3, pady=2)
+        self._feat_containers[key] = rows
+        ttk.Button(group, text="＋ Добавить", command=lambda k=key: self._add_feat_row(k)).pack(
+            anchor="w", padx=4, pady=(0, 4))
+
+    def _add_feat_row(self, key, feat=None):
+        feat = feat or {}
+        host = self._feat_containers[key]
+        card = ttk.Frame(host, padding=4, relief="groove")
+        card.pack(fill="x", pady=3)
+        top = ttk.Frame(card); top.pack(fill="x")
+        name = tk.StringVar(value=str(feat.get("name", "")))
+        ttk.Entry(top, textvariable=name).pack(side="left", fill="x", expand=True)
+        widgets = {"frame": card, "name": name}
+        def remove():
+            card.destroy()
+            if widgets in self._feat_fields[key]:
+                self._feat_fields[key].remove(widgets)
+            self._schedule_autosave()
+        ttk.Button(top, text="×", width=3, command=remove).pack(side="left", padx=(3, 0))
+        desc_value = str(feat.get("desc", ""))
+        ttk.Label(card, text="Описание", foreground=COL_MUTED).pack(anchor="w", pady=(3, 0))
+        # Estimate wrapped lines for the narrow right-hand panel. Keep every
+        # description expanded; the outer panel scrolls instead of each ability.
+        lines = desc_value.count("\n") + max(1, (len(desc_value) // 42) + 1)
+        desc = tk.Text(card, width=42, height=max(3, lines), wrap="word", undo=True,
+                       padx=7, pady=5, font=("Segoe UI", 10))
+        style_text(desc)
+        desc.pack(fill="x", pady=(3, 0))
+        desc.insert("1.0", desc_value)
+        widgets["desc"] = desc
+        self._feat_fields[key].append(widgets)
+        if self._autosave_ready:
+            name.trace_add("write", self._schedule_autosave)
+            desc.bind("<KeyRelease>", self._schedule_autosave, add="+")
+            desc.bind("<<Paste>>", self._schedule_autosave, add="+")
+            desc.bind("<<Cut>>", self._schedule_autosave, add="+")
+            # Adding an empty action is itself an edit and must be persisted.
+            self._schedule_autosave()
+        return widgets
+
+    def _pick_portrait(self):
+        path = ask_campaign_openfilename(
+            title="Портрет монстра", parent=self,
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"), ("Все файлы", "*.*")])
+        if path:
+            name = import_media(path)
+            if name:
+                self.v_token.set(name)
+
+    def _load(self):
+        m = self.monster
+        for var, value in ((self.v_name, m.name), (self.v_type, m.monster_type),
+                           (self.v_size, m.size), (self.v_align, m.alignment),
+                           (self.v_token, m.token_image or ""), (self.v_ac, m.ac),
+                           (self.v_hp, m.hp), (self.v_hd, m.hp_dice),
+                           (self.v_speed, m.speed), (self.v_cr, m.cr),
+                           (self.v_pb, getattr(m, "proficiency_bonus", 2))):
+            var.set(str(value if value is not None else ""))
+        for key, var in self.stat_vars.items():
+            var.set(str(m.stats.get(key, 10)))
+        for key, (var, pair) in self.def_vars.items():
+            val = getattr(m, key, [])
+            var.set(self._pair_text(val) if pair else self._str_text(val))
+        for key in self._feat_keys:
+            for feat in getattr(m, key, []) or []:
+                self._add_feat_row(key, feat if isinstance(feat, dict) else {"name": str(feat)})
+        self.notes.insert("1.0", m.notes or "")
+
+    @staticmethod
+    def _parse_items(value):
+        return [x.strip() for x in re.split(r"[,;\n]+", value or "") if x.strip()]
+
+    @classmethod
+    def _parse_pairs(cls, value):
+        out = []
+        for item in cls._parse_items(value):
+            match = re.match(r"^(.*?)(?:\s+([+-]?\d+))?$", item)
+            if match:
+                out.append({"name": match.group(1).strip(), "value": match.group(2) or ""})
+        return out
+
+    def _collect(self, silent=False):
+        m = self.monster
+        try:
+            m.name = self.v_name.get().strip() or "Монстр"
+            m.monster_type = self.v_type.get().strip()
+            m.size = self.v_size.get().strip() or "Средний"
+            m.alignment = self.v_align.get().strip()
+            m.ac = int(self.v_ac.get() or 0)
+            m.hp = int(self.v_hp.get() or 0)
+            m.hp_dice = self.v_hd.get().strip()
+            m.speed = self.v_speed.get().strip()
+            m.cr = self.v_cr.get().strip()
+            m.proficiency_bonus = int(self.v_pb.get() or 0)
+            m.stats = {key: int(var.get()) for key, var in self.stat_vars.items()}
+        except (ValueError, tk.TclError) as exc:
+            if not silent:
+                messagebox.showerror("Статблок", "Проверь числовые поля: %s" % exc,
+                                     parent=self.winfo_toplevel())
+            return False
+        m.token_image = self.v_token.get().strip() or None
+        for key, (var, pair) in self.def_vars.items():
+            setattr(m, key, self._parse_pairs(var.get()) if pair else self._parse_items(var.get()))
+        m.weapon_proficiencies = self._parse_items(self.def_vars["weapon_proficiencies"][0].get())
+        for key in self._feat_keys:
+            feats = []
+            for widgets in self._feat_fields[key]:
+                name = widgets["name"].get().strip()
+                desc = widgets["desc"].get("1.0", "end-1c").strip()
+                if name or desc:
+                    feats.append({"name": name or "Без названия", "desc": desc})
+            setattr(m, key, feats)
+        m.notes = self.notes.get("1.0", "end-1c").strip()
+        return True
+
+    def _install_autosave(self):
+        variables = [self.v_name, self.v_type, self.v_size, self.v_align,
+                     self.v_token, self.v_ac, self.v_hp, self.v_hd,
+                     self.v_speed, self.v_cr, self.v_pb]
+        variables.extend(self.stat_vars.values())
+        variables.extend(var for var, _pair in self.def_vars.values())
+        for var in variables:
+            var.trace_add("write", self._schedule_autosave)
+        self.notes.bind("<KeyRelease>", self._schedule_autosave, add="+")
+        self.notes.bind("<<Paste>>", self._schedule_autosave, add="+")
+        self.notes.bind("<<Cut>>", self._schedule_autosave, add="+")
+        # Feat rows loaded before this hook are wired here; rows added later
+        # attach their own traces in _add_feat_row.
+        for rows in self._feat_fields.values():
+            for row in rows:
+                row["name"].trace_add("write", self._schedule_autosave)
+                row["desc"].bind("<KeyRelease>", self._schedule_autosave, add="+")
+                row["desc"].bind("<<Paste>>", self._schedule_autosave, add="+")
+                row["desc"].bind("<<Cut>>", self._schedule_autosave, add="+")
+        self._autosave_ready = True
+
+    def _schedule_autosave(self, *_):
+        if not self._autosave_ready:
+            return
+        if self._autosave_job is not None:
+            try:
+                self.after_cancel(self._autosave_job)
+            except tk.TclError:
+                pass
+        try:
+            self._autosave_job = self.after(350, self._auto_save)
+        except tk.TclError:
+            self._autosave_job = None
+
+    def _auto_save(self):
+        self._autosave_job = None
+        try:
+            if self.winfo_exists():
+                self._save(silent=True)
+        except tk.TclError:
+            pass
+
+    def _save(self, silent=False):
+        if not self._collect(silent=silent):
+            return False
+        self.save_callback(self.monster)
+        return True
+
+    def _back(self):
+        if self._autosave_job is not None:
+            try:
+                self.after_cancel(self._autosave_job)
+            except tk.TclError:
+                pass
+            self._autosave_job = None
+        if not self._save():
+            return
+        self.back_callback()
+
+    def _to_map(self):
+        if self._save() and self.map_callback:
+            self.map_callback(self.monster)
+
+    def _to_combat(self):
+        if self._save() and self.combat_callback:
+            self.combat_callback(self.monster)
 
 
 # ---------------------------------------------------------------------------
 # Main application
 # ---------------------------------------------------------------------------
 class MasterApp:
-    def __init__(self, state: GameState, root: tk.Tk, port: int = 5000):
+    def __init__(self, state: GameState, root: tk.Tk, port: int = 5000,
+                 save_path=None):
         self.state = state
         self.root = root
         self.port = port
+        self.save_path = save_path
+        self._activate_campaign_storage(save_path)
 
         self.tool = "select"
+        self.draw_color = "#ffffff"
         self.zoom = 1.0
         self.pan_x = 0.0
         self.pan_y = 0.0
@@ -1119,10 +1736,15 @@ class MasterApp:
         self._current_shape = None
         self._pending_token_image = None
         self._photo_cache = {}
+        self._gif_frames = {}
+        self._gif_index = {}
+        self._gif_anim_job = None
         self._bg_crop_cache = {}
         self.second_win = None
         self.second_canvas = None
         self._local_track = None
+        self._music_channels = {}
+        self._music_sounds = {}
         self._undo_stack = []
         self._redo_stack = []
         self._erasing = False
@@ -1161,14 +1783,15 @@ class MasterApp:
         self.toolbar = ttk.Frame(self.root, padding=4)
         self.toolbar.pack(side="top", fill="x")
         tools = [
-            ("select", "Выбрать"), ("hand", "Рука"), ("brush", "Кисть"),
+            ("select", "Выбрать"), ("brush", "Кисть"),
             ("erase", "Ластик"), ("line", "Линия"), ("rect", "Прямоуг."),
-            ("oval", "Овал"), ("token", "Токен"), ("token_img", "Токен-фото"),
-            ("image", "Картинка"), ("video", "Видео"),
+            ("oval", "Овал"), ("token", "Токен"),
+            ("image", "Изображение"),
         ]
         self._tool_buttons = {}
+        ttk.Button(self.toolbar, text="✎ Кампания", command=self._rename_campaign).pack(side="right", padx=4)
         for key, label in tools:
-            b = tk.Button(self.toolbar, text=label, width=10, relief="flat",
+            b = tk.Button(self.toolbar, text=label, width=(12 if key == "image" else 10), relief="flat",
                           bd=0, padx=6, pady=3, cursor="hand2",
                           bg=COL_PANEL, fg=COL_TEXT,
                           activebackground=COL_ACCENT, activeforeground="#fff",
@@ -1238,10 +1861,13 @@ class MasterApp:
         self.quick_body = ttk.Frame(self.quick)
         self.quick_body.pack(fill="both", expand=True, padx=4, pady=4)
 
-        # Bestiary
+        # Bestiary: list view + inline detail editor in the same right panel.
         be = ttk.Frame(self.nb, padding=4)
+        self.bestiary_tab = be
         self.nb.add(be, text="Бестиарий")
-        search_row = ttk.Frame(be)
+        self.bestiary_list_view = ttk.Frame(be)
+        self.bestiary_list_view.pack(fill="both", expand=True)
+        search_row = ttk.Frame(self.bestiary_list_view)
         search_row.pack(fill="x", pady=(0, 5))
         ttk.Label(search_row, text="Поиск:").pack(side="left", padx=(0, 5))
         self.monster_search_var = tk.StringVar()
@@ -1252,20 +1878,23 @@ class MasterApp:
         self.monster_search_var.trace_add("write", lambda *_: self._refresh_bestiary_list())
         self._filtered_monster_indices = []
 
-        mon_list_frame = ttk.Frame(be)
+        mon_list_frame = ttk.Frame(self.bestiary_list_view)
         mon_list_frame.pack(fill="both", expand=True)
-        self.mon_list = tk.Listbox(mon_list_frame, height=12)
+        self.mon_list = tk.Listbox(mon_list_frame, height=12, exportselection=False)
         style_listbox(self.mon_list)
         grid_scrollable(self.mon_list, mon_list_frame, row=0, column=0)
         self.mon_list.bind("<Double-Button-1>", lambda e: self._edit_monster())
-        mb = ttk.Frame(be); mb.pack(fill="x", pady=4)
+        mb = ttk.Frame(self.bestiary_list_view); mb.pack(fill="x", pady=4)
         ttk.Button(mb, text="Добавить", command=self._add_monster).pack(side="left", padx=2)
-        ttk.Button(mb, text="Изменить", command=self._edit_monster).pack(side="left", padx=2)
-        ttk.Button(mb, text="Дублировать", command=self._duplicate_monster).pack(side="left", padx=2)
+        ttk.Button(mb, text="Открыть", command=self._edit_monster).pack(side="left", padx=2)
+        ttk.Button(mb, text="Копия", command=self._duplicate_monster).pack(side="left", padx=2)
         ttk.Button(mb, text="Удалить", command=self._del_monster).pack(side="left", padx=2)
-        mb2 = ttk.Frame(be); mb2.pack(fill="x", pady=2)
+        mb2 = ttk.Frame(self.bestiary_list_view); mb2.pack(fill="x", pady=2)
         ttk.Button(mb2, text="На карту", command=self._monster_to_map).pack(side="left", padx=2)
         ttk.Button(mb2, text="В бой", command=self._monster_to_combat).pack(side="left", padx=2)
+
+        self.bestiary_detail_host = ttk.Frame(be)
+        self._bestiary_detail = None
 
         # Combat
         cb = ttk.Frame(self.nb, padding=4)
@@ -1311,21 +1940,26 @@ class MasterApp:
         # Music
         mu = ttk.Frame(self.nb, padding=4)
         self.nb.add(mu, text="Музыка")
-        self.music_list = tk.Listbox(mu, height=7)
+        self.music_list = tk.Listbox(mu, height=9, selectmode="extended", exportselection=False)
         style_listbox(self.music_list)
         self.music_list.pack(fill="both", expand=True)
         mb3 = ttk.Frame(mu); mb3.pack(fill="x", pady=4)
-        ttk.Button(mb3, text="Добавить", command=self._add_track).pack(side="left", padx=2)
-        ttk.Button(mb3, text="Удалить", command=self._del_track).pack(side="left", padx=2)
+        ttk.Button(mb3, text="＋ Добавить файлы", command=self._add_track).pack(side="left", padx=2)
+        ttk.Button(mb3, text="Удалить выбранные", command=self._del_track).pack(side="left", padx=2)
         mctl = ttk.Frame(mu); mctl.pack(fill="x", pady=2)
-        ttk.Button(mctl, text="▶", command=self._music_play).pack(side="left", padx=2)
-        ttk.Button(mctl, text="⏸", command=self._music_pause).pack(side="left", padx=2)
-        ttk.Button(mctl, text="⏭", command=self._music_next).pack(side="left", padx=2)
-        ttk.Label(mu, text="Громкость").pack(anchor="w", pady=(8, 0))
-        self.music_vol = tk.DoubleVar(value=0.7)
+        ttk.Button(mctl, text="▶ Играть выбранные", command=self._music_play).pack(side="left", padx=2)
+        ttk.Button(mctl, text="■ Стоп выбранные", command=self._music_pause).pack(side="left", padx=2)
+        ttk.Button(mctl, text="■ Стоп всё", command=self._music_stop_all).pack(side="left", padx=2)
+        ttk.Label(mu, text="Громкость выбранной дорожки").pack(anchor="w", pady=(8, 0))
+        self.music_track_vol = tk.DoubleVar(value=1.0)
+        ttk.Scale(mu, from_=0, to=1, variable=self.music_track_vol,
+                  command=lambda v: self._music_track_volume_changed()).pack(fill="x")
+        self.music_list.bind("<<ListboxSelect>>", self._music_selection_changed)
+        ttk.Label(mu, text="Общая громкость").pack(anchor="w", pady=(8, 0))
+        self.music_vol = tk.DoubleVar(value=float(self.state.music.get("volume", 0.7)))
         ttk.Scale(mu, from_=0, to=1, variable=self.music_vol,
                   command=lambda v: self._music_set_volume()).pack(fill="x")
-        self.music_now = ttk.Label(mu, text="Сейчас: —", wraplength=360)
+        self.music_now = ttk.Label(mu, text="Активно: —", wraplength=360)
         self.music_now.pack(anchor="w", pady=4)
 
         # Notes: named private notes stored in the existing campaign notes field.
@@ -1380,9 +2014,92 @@ class MasterApp:
         self.status = ttk.Label(self.root, anchor="w", relief="sunken", padding=(6, 2))
         self.status.pack(side="bottom", fill="x")
 
+    def _rename_campaign(self):
+        new_name = simpledialog.askstring(
+            "Переименовать кампанию", "Новое название кампании:",
+            initialvalue=self.state.campaign_name, parent=self.root)
+        if not new_name or not new_name.strip():
+            return
+        new_name = new_name.strip()
+        old_path = getattr(self, "save_path", None)
+        if old_path:
+            folder = os.path.dirname(old_path)
+            safe = "".join(c if c.isalnum() or c in " _-" else "_" for c in new_name).strip()
+            new_path = os.path.join(folder, (safe or "campaign") + ".json")
+            if os.path.abspath(new_path) != os.path.abspath(old_path) and os.path.exists(new_path):
+                messagebox.showerror("Переименование", "Кампания с таким именем уже существует.", parent=self.root)
+                return
+            old_name = self.state.campaign_name
+            try:
+                self.state.campaign_name = new_name
+                self.state.save(new_path)
+                if os.path.abspath(new_path) != os.path.abspath(old_path) and os.path.exists(old_path):
+                    os.remove(old_path)
+                old_media = getattr(self, "media_dir", None)
+                new_media = os.path.splitext(os.path.abspath(new_path))[0] + "_files"
+                if old_media and os.path.abspath(old_media) != os.path.abspath(new_media) and os.path.isdir(old_media):
+                    try:
+                        if not os.path.exists(new_media):
+                            os.replace(old_media, new_media)
+                        else:
+                            os.makedirs(new_media, exist_ok=True)
+                            for filename in os.listdir(old_media):
+                                src = os.path.join(old_media, filename)
+                                dst = os.path.join(new_media, filename)
+                                if os.path.isfile(src) and not os.path.exists(dst):
+                                    shutil.move(src, dst)
+                        try:
+                            if not os.listdir(old_media):
+                                os.rmdir(old_media)
+                        except OSError:
+                            pass
+                    except OSError as move_error:
+                        messagebox.showwarning("Файлы кампании",
+                            "Кампания переименована, но папку вложений переместить не удалось.\n"
+                            "Старые файлы останутся доступны из прежней папки.\n%s" % move_error,
+                            parent=self.root)
+                        new_media = old_media
+                self.save_path = new_path
+                self._activate_campaign_storage(new_path if new_media != old_media else None)
+                if new_media == old_media:
+                    self.media_dir = old_media
+                    self.state.media_dir = old_media
+                    globals()["ACTIVE_MEDIA_DIR"] = old_media
+            except Exception as exc:
+                self.state.campaign_name = old_name
+                messagebox.showerror("Переименование", "Не удалось сохранить новое название:\\n%s" % exc, parent=self.root)
+                return
+        else:
+            self.state.campaign_name = new_name
+        self.root.title("D&D Мастер — %s" % self.state.campaign_name)
+        self.changed(refresh=False)
+
     # ------------------------------------------------------------- helpers
     def _url(self):
         return "http://%s:%d" % (lan_ip(), self.port)
+
+    def _activate_campaign_storage(self, save_path=None):
+        """Activate a folder next to the campaign save for all new attachments."""
+        global ACTIVE_MEDIA_DIR
+        if save_path:
+            folder = os.path.splitext(os.path.abspath(save_path))[0] + "_files"
+        else:
+            safe = re.sub(r"[^\w-]+", "_", self.state.campaign_name, flags=re.UNICODE).strip("_") or "campaign"
+            folder = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "data", "campaign_files", safe)
+        os.makedirs(folder, exist_ok=True)
+        self.media_dir = folder
+        self.state.media_dir = folder  # consumed by Flask /media route; not serialized
+        ACTIVE_MEDIA_DIR = folder
+
+    def _media_path(self, filename):
+        """Resolve new campaign media first, then legacy shared uploads."""
+        for folder in (getattr(self, "media_dir", None), UPLOADS_DIR):
+            if folder:
+                candidate = os.path.join(folder, filename)
+                if os.path.isfile(candidate):
+                    return candidate
+        return os.path.join(getattr(self, "media_dir", UPLOADS_DIR), filename)
 
     def _ui_alive(self):
         """Return False once Tk has started shutting down."""
@@ -1396,8 +2113,7 @@ class MasterApp:
             return
         try:
             self.status.config(
-                text="Кампания: %s   |   Сайт игроков: %s   |   Ревизия: %d"
-                     "   |   Второй экран — зеркало карты" % (
+                text="Кампания: %s   |   Сайт игроков: %s   |   Ревизия: %d" % (
                          self.state.campaign_name, self._url(), self.state.revision))
             self.root.after(2000, self._update_status)
         except tk.TclError:
@@ -1469,6 +2185,7 @@ class MasterApp:
             self._render_viewport(self.canvas, vp, self.zoom, True, 0, 0)
             self._publish_viewport(vp)
             self._schedule_second_screen_sync(vp)
+            self._ensure_gif_animation()
         except tk.TclError:
             # Ignore a redraw that races with closing the root window.
             return
@@ -1524,6 +2241,12 @@ class MasterApp:
                                        dash=(4, 4))
                 else:
                     self._placeholder(c, x, y, ww, hh, "IMG")
+            elif o.kind == "gif" and o.path:
+                ph = self._gif_photo(o, max(1, int(ww)), max(1, int(hh)))
+                if ph:
+                    c.create_image(x + ww / 2, y + hh / 2, image=ph)
+                else:
+                    self._placeholder(c, x, y, ww, hh, "GIF")
             else:
                 self._placeholder(c, x, y, ww, hh,
                                   "▶ видео" if o.kind == "video" else "?")
@@ -1536,13 +2259,22 @@ class MasterApp:
             cy = t.y * scale + oy
             s = t.size * scale
             if t.image:
-                ph = self._photo(t.image, int(s), rotation=t.rotation)
+                ph = self._token_photo(t.image, int(s), t.rotation,
+                                       getattr(t, "image_zoom", 1.0),
+                                       getattr(t, "image_offset_x", 0.5),
+                                       getattr(t, "image_offset_y", 0.5), master=c)
                 if ph:
                     c.create_image(cx, cy, image=ph)
                 else:
                     self._draw_token_circle(c, cx, cy, s, t)
             else:
                 self._draw_token_circle(c, cx, cy, s, t)
+            # The plugin renders independent status rings over any token portrait.
+            renderer = getattr(self, "_effect_ring_renderer", None)
+            if renderer and getattr(t, "effects", None):
+                effect_photo = renderer.photo(t, int(s))
+                if effect_photo:
+                    c.create_image(cx, cy, image=effect_photo)
             if t.show_label and t.name:
                 c.create_text(cx, cy + s / 2 + 9 * max(scale, 0.5), text=t.name,
                               fill="#e6e8ef",
@@ -1592,6 +2324,81 @@ class MasterApp:
         if self.selected is not None:
             self._draw_selection(c, scale, ox, oy)
 
+    def _load_gif_frames(self, filename):
+        if filename in self._gif_frames:
+            return self._gif_frames[filename]
+        path = self._media_path(filename)
+        frames, durations = [], []
+        try:
+            with Image.open(path) as im:
+                for frame in ImageSequence.Iterator(im):
+                    frames.append(frame.convert("RGBA").copy())
+                    durations.append(max(40, int(frame.info.get("duration", im.info.get("duration", 100)) or 100)))
+                    if len(frames) >= 180:
+                        break
+        except Exception as exc:
+            print("[gif] cannot load %s: %s" % (filename, exc))
+            return None
+        if not frames:
+            return None
+        self._gif_frames[filename] = (frames, durations)
+        self._gif_index.setdefault(filename, 0)
+        return self._gif_frames[filename]
+
+    def _gif_photo(self, overlay, width, height):
+        data = self._load_gif_frames(overlay.path)
+        if not data:
+            return None
+        frames, durations = data
+        idx = self._gif_index.get(overlay.path, 0) % len(frames)
+        key = ("gif", overlay.path, idx, width, height, round(overlay.rotation))
+        if key not in self._photo_cache:
+            try:
+                fitted = ImageOps.contain(frames[idx], (width, height), Image.Resampling.LANCZOS)
+                frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                frame.alpha_composite(fitted, ((width - fitted.width) // 2,
+                                               (height - fitted.height) // 2))
+                if overlay.rotation:
+                    frame = frame.rotate(-overlay.rotation, expand=False, resample=Image.Resampling.BICUBIC)
+                if len(self._photo_cache) > 500:
+                    self._photo_cache.clear()
+                self._photo_cache[key] = ImageTk.PhotoImage(frame)
+            except Exception:
+                return None
+        return self._photo_cache[key]
+
+    def _animate_gifs(self):
+        self._gif_anim_job = None
+        if not self._ui_alive():
+            return
+        active = []
+        gif_paths = {o.path for o in self.state.overlays
+                     if o.kind == "gif" and o.path}
+        gif_paths.update(t.image for t in self.state.tokens
+                         if t.image and str(t.image).lower().endswith(".gif") and not t.hidden)
+        for filename in gif_paths:
+            data = self._load_gif_frames(filename)
+            if not data:
+                continue
+            frames, durations = data
+            if len(frames) > 1:
+                idx = (self._gif_index.get(filename, 0) + 1) % len(frames)
+                self._gif_index[filename] = idx
+                active.append(durations[idx])
+        if active:
+            # Не даём redraw() поставить второй параллельный таймер.
+            self._gif_anim_job = "running"
+            self.redraw()
+            delay = max(40, min(active))
+            self._gif_anim_job = self.root.after(delay, self._animate_gifs)
+
+    def _ensure_gif_animation(self):
+        has_overlay_gif = any(o.kind == "gif" and o.path for o in self.state.overlays)
+        has_token_gif = any(t.image and str(t.image).lower().endswith(".gif") and not t.hidden
+                            for t in self.state.tokens)
+        if self._gif_anim_job is None and (has_overlay_gif or has_token_gif):
+            self._gif_anim_job = self.root.after(80, self._animate_gifs)
+
     def _bg_crop(self, filename, ix0, iy0, ix1, iy1, scale):
         key = (filename, round(ix0, 1), round(iy0, 1),
                round(ix1, 1), round(iy1, 1), round(scale, 3))
@@ -1602,7 +2409,7 @@ class MasterApp:
         m = self.state.map
         img = self._source_image_cache.get(filename)
         if img is None:
-            path = os.path.join(UPLOADS_DIR, filename)
+            path = self._media_path(filename)
             try:
                 with Image.open(path) as source:
                     img = source.convert("RGB")
@@ -1635,18 +2442,75 @@ class MasterApp:
 
     def _draw_token_circle(self, c, cx, cy, s, t):
         r = s / 2
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=t.color,
-                      outline="#ffffff", width=2)
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#111722",
+                      outline="#d9b875", width=max(2, int(s * 0.055)))
+        c.create_oval(cx - r * 0.86, cy - r * 0.86,
+                      cx + r * 0.86, cy + r * 0.86,
+                      fill=t.color, outline="#ffffff", width=max(1, int(s * 0.025)))
         c.create_text(cx, cy, text=t.name[:1].upper() if t.name else "?",
-                      fill="#fff", font=("TkDefaultFont", int(max(1, r * 0.8))))
+                      fill="#fff", font=("TkDefaultFont", int(max(1, r * 0.72)), "bold"))
+
+    def _token_photo(self, filename, box, rotation=0.0, crop_zoom=1.0,
+                     crop_x=0.5, crop_y=0.5, master=None, cache=True):
+        """Render a circular portrait; GIF portraits use their current frame."""
+        side = max(1, int(box))
+        crop_zoom = max(1.0, min(4.0, float(crop_zoom or 1.0)))
+        crop_x = max(0.0, min(1.0, float(crop_x if crop_x is not None else 0.5)))
+        crop_y = max(0.0, min(1.0, float(crop_y if crop_y is not None else 0.5)))
+        frame_index = self._gif_index.get(filename, 0) if str(filename).lower().endswith(".gif") else 0
+        key = ("token", filename, side, round(rotation, 1), round(crop_zoom, 2),
+               round(crop_x, 2), round(crop_y, 2), frame_index)
+        if cache and key in self._photo_cache:
+            return self._photo_cache[key]
+        if cache and len(self._photo_cache) > 350:
+            self._photo_cache.clear()
+        try:
+            base = None
+            if str(filename).lower().endswith(".gif"):
+                data = self._load_gif_frames(filename)
+                if data and data[0]:
+                    frames, _durations = data
+                    base = frames[frame_index % len(frames)].copy()
+            if base is None:
+                with Image.open(self._media_path(filename)) as source:
+                    base = source.convert("RGBA")
+            if rotation:
+                base = base.rotate(-rotation, expand=True,
+                                   resample=Image.Resampling.BICUBIC)
+            width, height = base.size
+            crop_side = max(1.0, min(width, height) / crop_zoom)
+            left = (width - crop_side) * crop_x
+            top = (height - crop_side) * crop_y
+            crop = base.crop((int(left), int(top),
+                              int(left + crop_side), int(top + crop_side)))
+            high = side * 3
+            image = crop.resize((high, high), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (high, high), 0)
+            ImageDraw.Draw(mask).ellipse((3, 3, high - 4, high - 4), fill=255)
+            image.putalpha(mask)
+            frame = Image.new("RGBA", (high, high), (0, 0, 0, 0))
+            frame.alpha_composite(image)
+            draw = ImageDraw.Draw(frame)
+            draw.ellipse((2, 2, high - 3, high - 3), outline=(16, 20, 28, 255), width=max(3, side // 16))
+            draw.ellipse((7, 7, high - 8, high - 8), outline=(222, 190, 122, 255), width=max(2, side // 28))
+            frame = frame.resize((side, side), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(frame, master=master or self.root)
+            if cache:
+                self._photo_cache[key] = photo
+            return photo
+        except Exception as exc:
+            # Keep the error for the crop dialog, which can display a useful message.
+            self._last_token_photo_error = str(exc)
+            return None
 
     def _draw_selection(self, c, scale, ox, oy):
         o = self.selected
         if isinstance(o, Token):
             x, y = o.x * scale + ox, o.y * scale + oy
             s = o.size * scale
-            c.create_rectangle(x - s / 2, y - s / 2, x + s / 2, y + s / 2,
-                               outline="#ffd34d", width=2, dash=(4, 3))
+            c.create_oval(x - s / 2 - 3, y - s / 2 - 3,
+                          x + s / 2 + 3, y + s / 2 + 3,
+                          outline="#ffd34d", width=2, dash=(4, 3))
         elif isinstance(o, Overlay):
             x, y = o.x * scale + ox, o.y * scale + oy
             w, h = o.w * scale, o.h * scale
@@ -1663,7 +2527,7 @@ class MasterApp:
         if key not in self._photo_cache:
             if len(self._photo_cache) > 300:
                 self._photo_cache.clear()
-            path = os.path.join(UPLOADS_DIR, filename)
+            path = self._media_path(filename)
             try:
                 self._photo_cache[key] = make_photo(path, box, rotation)
             except Exception:  # noqa: BLE001
@@ -1676,7 +2540,7 @@ class MasterApp:
         for k, b in self._tool_buttons.items():
             b.config(bg=COL_ACCENT if k == key else COL_PANEL,
                      fg="#ffffff" if k == key else COL_TEXT)
-        if key in ("token", "token_img", "image", "video"):
+        if key in ("token", "image", "gif", "video"):
             self.selected = None
             self._sync_selection_bar()
 
@@ -1709,18 +2573,24 @@ class MasterApp:
         self.changed(refresh=False)
 
     def _set_background(self):
-        path = filedialog.askopenfilename(
+        path = ask_campaign_openfilename(
             title="Фон карты",
-            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"),
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.bmp"),
                        ("Все файлы", "*.*")])
         if not path:
+            return
+        try:
+            with Image.open(path) as source:
+                if source.format not in ("PNG", "JPEG", "WEBP", "BMP"):
+                    raise ValueError("Фон должен быть статичным изображением PNG, JPG, WEBP или BMP.")
+                w, h = source.size
+        except Exception as exc:
+            messagebox.showerror("Фон карты", str(exc), parent=self.root)
             return
         name = import_media(path)
         if not name:
             return
         with self.state.lock:
-            img = Image.open(path)
-            w, h = img.size
             self._push_undo()
             self.state.map.background = name
             self.state.map.width = max(200, w)
@@ -1793,9 +2663,34 @@ class MasterApp:
         self.canvas.bind("<Control-MouseWheel>", self._on_wheel)
         self.canvas.bind("<Configure>", self._on_configure)
         self.canvas.bind("<Delete>", lambda e: self._delete_selected())
-        self.canvas.bind("<Control-z>", lambda e: self._undo())
-        self.canvas.bind("<Control-y>", lambda e: self._redo())
-        self.canvas.bind("<Control-Z>", lambda e: self._redo())
+        # На русской раскладке Tk отдаёт кириллический keysym, но физический
+        # keycode остаётся тем же. Поэтому системные Ctrl-комбинации ловим по keycode.
+        self.root.bind_all("<Control-KeyPress>", self._global_ctrl_shortcuts, add="+")
+
+    def _global_ctrl_shortcuts(self, event):
+        key = (event.keysym or "").lower()
+        physical = getattr(event, "keycode", 0)
+        widget = self.root.focus_get()
+        is_undo = key in ("z", "я") or physical == 90
+        is_redo = key in ("y", "н") or physical == 89
+        if widget is not None and isinstance(widget, tk.Text):
+            try:
+                if is_undo:
+                    widget.edit_undo(); return "break"
+                if is_redo:
+                    widget.edit_redo(); return "break"
+            except tk.TclError:
+                return "break"
+        elif widget is not None and widget.winfo_class() in ("Entry", "TEntry", "TCombobox", "Spinbox"):
+            # Не перехватываем системное редактирование полей ввода.
+            return None
+        if is_undo:
+            self._undo(); return "break"
+        if is_redo:
+            self._redo(); return "break"
+        if (key in ("v", "м") or physical == 86) and widget is self.canvas:
+            self._paste_image_from_clipboard(); return "break"
+        return None
 
     def _on_configure(self, event):
         if self._resize_pending:
@@ -1841,7 +2736,10 @@ class MasterApp:
             self.selected = obj
             self._sync_selection_bar()
             if isinstance(obj, Token):
-                self._select_character_for_token(obj)
+                if obj.linked_kind == "monster" and obj.linked_id:
+                    self._show_monster_for_token(obj)
+                else:
+                    self._select_character_for_token(obj)
             if isinstance(obj, (Token, Overlay)):
                 self._push_undo()
                 self._drag_off = (x - obj.x, y - obj.y)
@@ -1865,8 +2763,6 @@ class MasterApp:
                     t.name = os.path.splitext(self._pending_token_image)[0]
                 self.state.tokens.append(t)
             self.changed(refresh=False)
-        elif self.tool == "token_img":
-            self._choose_token_image()
         elif self.tool == "image":
             self._choose_overlay("image")
         elif self.tool == "video":
@@ -1918,7 +2814,7 @@ class MasterApp:
         if self.tool in ("brush", "rect", "oval"):
             self._open_brush_panel(event)
             return
-        if self.tool in ("token", "token_img", "image", "video"):
+        if self.tool in ("token", "image", "video"):
             self.set_tool("select")
             return
         x, y = self._lxy(event)
@@ -1937,7 +2833,7 @@ class MasterApp:
                 return d
         for t in reversed(self.state.tokens):
             r = t.size / 2
-            if not t.hidden and abs(x - t.x) <= r and abs(y - t.y) <= r:
+            if not t.hidden and (x - t.x) ** 2 + (y - t.y) ** 2 <= r * r:
                 return t
         for o in reversed(self.state.overlays):
             if o.x <= x <= o.x + o.w and o.y <= y <= o.y + o.h:
@@ -2052,7 +2948,7 @@ class MasterApp:
 
     # ------------------------------------------------------ token/overlay add
     def _choose_token_image(self):
-        path = filedialog.askopenfilename(
+        path = ask_campaign_openfilename(
             title="Изображение токена",
             filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"),
                        ("Все файлы", "*.*")])
@@ -2061,23 +2957,20 @@ class MasterApp:
             if self._pending_token_image:
                 self.set_tool("token")
 
-    def _choose_overlay(self, kind):
-        if kind == "image":
-            path = filedialog.askopenfilename(
-                title="Картинка",
-                filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"),
-                           ("Все файлы", "*.*")])
-            name = import_media(path) if path else None
-        else:
-            name = simpledialog.askstring("Видео",
-                                          "URL видео или путь к файлу (mp4/webm):",
-                                          parent=self.root)
-            if name and os.path.exists(name):
-                name = import_media(name)
+    def _choose_overlay(self, kind="image"):
+        path = ask_campaign_openfilename(
+            title="Добавить изображение на карту",
+            filetypes=[("Изображения и GIF", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
+                       ("Все файлы", "*.*")], parent=self.root)
+        if not path:
+            return
+        name = import_media(path)
         if not name:
             return
         self._push_undo()
         m = self.state.map
+        # GIF распознаётся автоматически в общем пункте «Изображение».
+        kind = "gif" if os.path.splitext(path)[1].lower() == ".gif" else "image"
         o = Overlay(kind, name, m.width / 2 - 100, m.height / 2 - 75, 200, 150)
         with self.state.lock:
             self.state.overlays.append(o)
@@ -2085,6 +2978,7 @@ class MasterApp:
         self._sync_selection_bar()
         self.set_tool("select")
         self.changed(refresh=False)
+        self._ensure_gif_animation()
 
     # ------------------------------------------------- selection bar sync
     def _sync_selection_bar(self):
@@ -2113,7 +3007,7 @@ class MasterApp:
         self.sel_hidden.set(bool(getattr(o, "hidden", False)))
         self.selbar_label.config(
             text="Токен" if isinstance(o, Token) else
-            ("Картинка" if getattr(o, "kind", "") == "image" else "Видео"))
+            ("GIF-анимация" if getattr(o, "kind", "") == "gif" else ("Картинка" if getattr(o, "kind", "") == "image" else "Видео")))
 
     def _selbar_enable(self, on):
         st = "normal" if on else "disabled"
@@ -2199,6 +3093,109 @@ class MasterApp:
         self._restore_scene(self._redo_stack.pop())
 
     # ------------------------------------------------------- token menu
+    def _open_token_crop_editor(self, token):
+        """Live editor for portrait rotation, zoom and crop position."""
+        if not token.image:
+            messagebox.showinfo("Портрет", "У этого токена пока нет фотографии.", parent=self.root)
+            return
+        d = tk.Toplevel(self.root)
+        d.title("Настройка фотографии токена")
+        d.configure(bg=COL_BG)
+        d.geometry("420x760")
+        d.minsize(420, 700)
+        d.transient(self.root)
+
+        rot_var = tk.DoubleVar(value=float(getattr(token, "rotation", 0.0)))
+        zoom_var = tk.DoubleVar(value=float(getattr(token, "image_zoom", 1.0)))
+        x_var = tk.DoubleVar(value=float(getattr(token, "image_offset_x", 0.5)) * 100)
+        y_var = tk.DoubleVar(value=float(getattr(token, "image_offset_y", 0.5)) * 100)
+        tk.Label(d, text="Предпросмотр обрезки", bg=COL_BG, fg=COL_TEXT,
+                 font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=18, pady=(12, 4))
+        preview = tk.Canvas(d, width=300, height=300, bg="#111722",
+                            highlightthickness=1, highlightbackground=COL_BORDER)
+        preview.pack(padx=18, pady=(0, 8))
+        preview_photo = {"value": None}
+        preview.create_oval(21, 21, 279, 279, outline="#526078", dash=(4, 4), tags="guide")
+
+        def update_preview(*_):
+            preview.delete("image")
+            preview.delete("error")
+            preview_photo["value"] = None
+            try:
+                self._last_token_photo_error = ""
+                photo = self._token_photo(token.image, 260, rotation=rot_var.get(),
+                                          crop_zoom=zoom_var.get(),
+                                          crop_x=x_var.get() / 100.0,
+                                          crop_y=y_var.get() / 100.0,
+                                          master=preview, cache=False)
+                if photo is not None:
+                    preview.create_image(150, 150, image=photo, tags="image")
+                    preview_photo["value"] = photo
+                else:
+                    reason = getattr(self, "_last_token_photo_error", "неизвестная ошибка")
+                    preview.create_text(150, 150, text="Не удалось показать фото\n%s" % reason,
+                                        fill="#ffb4a9", width=260, justify="center", tags="error")
+            except Exception as exc:
+                preview.create_text(150, 150, text="Не удалось показать фото\n%s" % exc,
+                                    fill="#ffb4a9", width=260, justify="center", tags="error")
+
+        controls = tk.Frame(d, bg=COL_BG)
+        controls.pack(fill="x", padx=18, pady=3)
+
+        def add_scale(label, var, low, high, resolution, suffix=""):
+            tk.Label(controls, text=label, bg=COL_BG, fg=COL_TEXT).pack(anchor="w", pady=(5, 0))
+            scale = tk.Scale(controls, variable=var, from_=low, to=high,
+                             resolution=resolution, orient="horizontal", length=360,
+                             bg=COL_BG, fg=COL_TEXT, troughcolor=COL_FIELD,
+                             highlightthickness=0, showvalue=True)
+            scale.pack(fill="x")
+            return scale
+
+        add_scale("Поворот фотографии", rot_var, 0, 360, 1, "°")
+        rotate_row = tk.Frame(controls, bg=COL_BG)
+        rotate_row.pack(fill="x", pady=(0, 3))
+        tk.Button(rotate_row, text="↶ −90°", command=lambda: rot_var.set((rot_var.get() - 90) % 360),
+                  bg=COL_PANEL, fg=COL_TEXT, relief="flat").pack(side="left", padx=(0, 4))
+        tk.Button(rotate_row, text="+90° ↷", command=lambda: rot_var.set((rot_var.get() + 90) % 360),
+                  bg=COL_PANEL, fg=COL_TEXT, relief="flat").pack(side="left")
+        add_scale("Размер обрезки / приближение", zoom_var, 1.0, 4.0, 0.05)
+        add_scale("Смещение по горизонтали", x_var, 0, 100, 1)
+        add_scale("Смещение по вертикали", y_var, 0, 100, 1)
+
+        # Tk variables also respond to direct keyboard edits and rotate buttons.
+        for var in (rot_var, zoom_var, x_var, y_var):
+            var.trace_add("write", update_preview)
+
+        footer = tk.Frame(d, bg=COL_BG)
+        footer.pack(fill="x", padx=18, pady=(8, 14))
+
+        def reset():
+            rot_var.set(0)
+            zoom_var.set(1.0)
+            x_var.set(50)
+            y_var.set(50)
+
+        def save():
+            token.rotation = float(rot_var.get()) % 360
+            token.image_zoom = max(1.0, min(4.0, float(zoom_var.get())))
+            token.image_offset_x = max(0.0, min(1.0, float(x_var.get()) / 100.0))
+            token.image_offset_y = max(0.0, min(1.0, float(y_var.get()) / 100.0))
+            self._photo_cache.clear()
+            self.state.bump()
+            self.redraw()
+            d.destroy()
+
+        tk.Button(footer, text="Сбросить", command=reset,
+                  bg=COL_PANEL, fg=COL_TEXT, relief="flat").pack(side="left")
+        tk.Button(footer, text="Отмена", command=d.destroy,
+                  bg=COL_PANEL, fg=COL_TEXT, relief="flat").pack(side="right", padx=(4, 0))
+        tk.Button(footer, text="Применить", command=save,
+                  bg=COL_ACCENT, fg="#ffffff", relief="flat").pack(side="right")
+        d.bind("<Escape>", lambda _e: d.destroy())
+        update_preview()
+        d.grab_set()
+        d.focus_set()
+
     def _open_token_menu(self, event, token):
         self.selected = token
         self._sync_selection_bar()
@@ -2214,14 +3211,12 @@ class MasterApp:
         frame.pack(padx=1, pady=1)
         tk.Label(frame, text=token.name or "Токен", bg=COL_PANEL, fg=COL_TEXT,
                  font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
-        tk.Label(frame, text="Угол", bg=COL_PANEL, fg=COL_MUTED).pack(anchor="w")
-        rot = tk.Scale(frame, from_=0, to=360, orient="horizontal", length=230,
-                       bg=COL_PANEL, fg=COL_TEXT, troughcolor=COL_FIELD,
-                       highlightthickness=0,
-                       command=lambda v: self._menu_rot(token, float(v)))
-        rot.set(token.rotation)
-        rot.pack()
-        tk.Label(frame, text="Размер", bg=COL_PANEL, fg=COL_MUTED).pack(anchor="w")
+        tk.Label(frame, text="Портрет токена", bg=COL_PANEL, fg=COL_MUTED).pack(anchor="w")
+        tk.Button(frame, text="Настроить фото и обрезку…",
+                  command=lambda: (menu.destroy(), self._open_token_crop_editor(token)),
+                  bg=COL_FIELD, fg=COL_TEXT, relief="flat", padx=8, pady=5).pack(
+                      fill="x", pady=(2, 6))
+        tk.Label(frame, text="Размер токена на карте", bg=COL_PANEL, fg=COL_MUTED).pack(anchor="w")
         size = tk.Scale(frame, from_=10, to=400, orient="horizontal", length=230,
                         bg=COL_PANEL, fg=COL_TEXT, troughcolor=COL_FIELD,
                         highlightthickness=0,
@@ -2236,6 +3231,12 @@ class MasterApp:
                           ("Дублировать", lambda: self._duplicate_token(token))]:
             tk.Button(row, text=text, command=cmd, bg=COL_PANEL, fg=COL_TEXT,
                       relief="flat").pack(side="left", padx=1)
+        effect_open = getattr(self, "_open_effects_editor", None)
+        if callable(effect_open):
+            tk.Button(frame, text="Обводка эффектов…",
+                      command=lambda: (menu.destroy(), effect_open(token)),
+                      bg=COL_FIELD, fg=COL_TEXT, relief="flat", padx=8, pady=5).pack(
+                          fill="x", pady=(5, 2))
         row2 = tk.Frame(frame, bg=COL_PANEL)
         row2.pack(fill="x", pady=(4, 0))
         for text, cmd in [("Скрыть/Показать", lambda: self._toggle_token_hidden(token)),
@@ -2256,26 +3257,40 @@ class MasterApp:
         self.state.bump()
         self.redraw()
 
+    def _menu_crop(self, token, axis, value):
+        if axis == "zoom":
+            token.image_zoom = max(1.0, min(3.5, float(value)))
+        elif axis == "x":
+            token.image_offset_x = max(0.0, min(1.0, float(value)))
+        elif axis == "y":
+            token.image_offset_y = max(0.0, min(1.0, float(value)))
+        self.state.bump()
+        self.redraw()
+
+    def _show_monster_for_token(self, token):
+        idx = next((i for i, x in enumerate(self.state.monsters)
+                    if x.id == token.linked_id), None)
+        if idx is None:
+            return False
+        self.nb.select(self.bestiary_tab)
+        # Clicking the same monster again should not rebuild the editor or
+        # discard text typed during the autosave debounce interval.
+        if (self._bestiary_detail is not None and
+                self._bestiary_detail.monster.id == token.linked_id):
+            return True
+        self._open_bestiary_detail(self.state.monsters[idx], is_new=False)
+        return self._bestiary_detail is not None
+
     def _linked_statblock(self, token):
-        if token.linked_kind == "monster":
-            idx = next((i for i, x in enumerate(self.state.monsters)
-                        if x.id == token.linked_id), None)
-            if idx is not None:
-                e = MonsterEditor(self.root, self.state.monsters[idx])
-                self.root.wait_window(e)
-                if e.result:
-                    self.state.monsters[idx] = e.result
-                self.changed(refresh=False)
-                return
+        if token.linked_kind == "monster" and self._show_monster_for_token(token):
+            return
         elif token.linked_kind == "character":
             idx = next((i for i, x in enumerate(self.state.characters)
                         if x.id == token.linked_id), None)
             if idx is not None:
-                e = CharacterEditor(self.root, self.state.characters[idx])
+                e = CharacterEditor(self.root, self.state.characters[idx],
+                                    save_callback=self._save_character_from_editor)
                 self.root.wait_window(e)
-                if e.result:
-                    self.state.characters[idx] = e.result
-                self.changed(refresh=False)
                 return
         messagebox.showinfo("Статблок", "У токена нет связанного статблока.",
                             parent=self.root)
@@ -2301,7 +3316,7 @@ class MasterApp:
         ttk.Entry(d, textvariable=color, width=12).grid(row=4, column=1, sticky="w")
 
         def pick():
-            path = filedialog.askopenfilename(
+            path = ask_campaign_openfilename(
                 title="Картинка токена",
                 filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.gif"),
                            ("Все файлы", "*.*")])
@@ -2377,7 +3392,7 @@ class MasterApp:
         self.dice_list.configure(state="disabled")
         self.music_list.delete(0, "end")
         for i, t in enumerate(self.state.music["tracks"]):
-            cur = "▶ " if self.state.music["current"] == i else "  "
+            cur = "▶ " if i in self._music_channels else "  "
             self.music_list.insert("end", "%s%s" % (cur, t["name"]))
         if music_sel and music_sel[0] < len(self.state.music["tracks"]):
             self.music_list.selection_set(music_sel[0])
@@ -2450,24 +3465,33 @@ class MasterApp:
         self.char_list.see(idx)
         self._refresh_quick()
 
+    def _save_character_from_editor(self, character):
+        with self.state.lock:
+            existing = next((i for i, c in enumerate(self.state.characters)
+                             if c.id == character.id), None)
+            if existing is None:
+                self.state.characters.append(character)
+            else:
+                self.state.characters[existing] = character
+            self.state.bump()
+        if self._ui_alive():
+            try:
+                self.refresh_lists()
+            except tk.TclError:
+                pass
+
     def _add_character(self):
-        e = CharacterEditor(self.root)
+        e = CharacterEditor(self.root, save_callback=self._save_character_from_editor)
         self.root.wait_window(e)
-        if e.result:
-            with self.state.lock:
-                self.state.characters.append(e.result)
-            self.changed(refresh=False)
 
     def _edit_character(self):
         sel = self.char_list.curselection()
         if not sel:
             return
         idx = sel[0]
-        e = CharacterEditor(self.root, self.state.characters[idx])
+        e = CharacterEditor(self.root, self.state.characters[idx],
+                            save_callback=self._save_character_from_editor)
         self.root.wait_window(e)
-        if e.result:
-            self.state.characters[idx] = e.result
-        self.changed(refresh=False)
 
     def _del_character(self):
         sel = self.char_list.curselection()
@@ -2555,14 +3579,23 @@ class MasterApp:
             self.mon_list.delete(0, "end")
             self._filtered_monster_indices = []
             for real_idx, monster in enumerate(self.state.monsters):
+                action_text = " ".join(
+                    str(x.get("name", "")) + " " + str(x.get("desc", ""))
+                    for group in (monster.traits, monster.actions,
+                                  getattr(monster, "bonus_actions", []),
+                                  getattr(monster, "reactions", []),
+                                  monster.legendary,
+                                  getattr(monster, "lair_actions", []),
+                                  getattr(monster, "regional_effects", []))
+                    for x in group if isinstance(x, dict))
                 searchable = " ".join(str(value or "") for value in (
                     monster.name, monster.monster_type, monster.size,
                     monster.alignment, monster.cr, monster.ac, monster.hp,
-                    monster.speed)).casefold()
+                    monster.speed, action_text)).casefold()
                 if query and query not in searchable:
                     continue
                 self._filtered_monster_indices.append(real_idx)
-                self.mon_list.insert("end", "%s (КД %s, %d ХП)" % (
+                self.mon_list.insert("end", "%s  ·  КД %s  ·  %s ХП" % (
                     monster.name, monster.ac, monster.hp))
             if selected_real in self._filtered_monster_indices:
                 self.mon_list.selection_set(self._filtered_monster_indices.index(selected_real))
@@ -2578,44 +3611,73 @@ class MasterApp:
             return None
         return self._filtered_monster_indices[visible_idx]
 
+    def _show_bestiary_list(self):
+        if self._bestiary_detail is not None:
+            self._bestiary_detail.destroy()
+            self._bestiary_detail = None
+        self.bestiary_detail_host.pack_forget()
+        self.bestiary_list_view.pack(fill="both", expand=True)
+        self._refresh_bestiary_list()
+
+    def _save_bestiary_monster(self, monster, is_new=False):
+        with self.state.lock:
+            existing = next((i for i, m in enumerate(self.state.monsters)
+                             if m.id == monster.id), None)
+            if existing is None:
+                self.state.monsters.append(monster)
+            else:
+                self.state.monsters[existing] = monster
+        self.changed(refresh=False)
+
+    def _open_bestiary_detail(self, monster, is_new=False):
+        # Flush the previous monster before replacing its editor (for example,
+        # when the user clicks a different monster token on the map).
+        if self._bestiary_detail is not None:
+            current = self._bestiary_detail
+            if current._autosave_job is not None:
+                try:
+                    current.after_cancel(current._autosave_job)
+                except tk.TclError:
+                    pass
+                current._autosave_job = None
+            if not current._save(silent=True):
+                messagebox.showwarning(
+                    "Автосохранение",
+                    "В текущем статблоке есть незавершённое числовое поле. Исправь его перед переключением.",
+                    parent=self.root)
+                return False
+            current.destroy()
+            self._bestiary_detail = None
+        self.bestiary_list_view.pack_forget()
+        self.bestiary_detail_host.pack(fill="both", expand=True)
+        self._bestiary_detail = BestiaryMonsterPanel(
+            self.bestiary_detail_host, monster,
+            save_callback=lambda m: self._save_bestiary_monster(m, is_new),
+            back_callback=self._show_bestiary_list,
+            map_callback=lambda m: self._add_to_map(m.name, m.token_image, m.hp, m.hp, m.id, "monster"),
+            combat_callback=self._add_monster_to_combat)
+        self._bestiary_detail.pack(fill="both", expand=True)
+        return True
+
     def _duplicate_monster(self):
         idx = self._selected_monster_index()
         if idx is None:
             messagebox.showinfo("Бестиарий", "Сначала выберите монстра для дублирования.", parent=self.root)
             return
-        # Round-trip through the model serializer to make a fully independent copy
-        # while preserving every statblock field; assign a fresh identity.
         original = self.state.monsters[idx]
         duplicate = Monster.from_dict(original.to_dict())
         duplicate.id = uid("mon")
         duplicate.name = (original.name or "Монстр") + " (копия)"
-        with self.state.lock:
-            self.state.monsters.insert(idx + 1, duplicate)
-        self.changed(refresh=False)
-        self._refresh_bestiary_list()
-        if idx + 1 in self._filtered_monster_indices:
-            visible_idx = self._filtered_monster_indices.index(idx + 1)
-            self.mon_list.selection_clear(0, "end")
-            self.mon_list.selection_set(visible_idx)
-            self.mon_list.see(visible_idx)
+        self._open_bestiary_detail(duplicate, is_new=True)
 
     def _add_monster(self):
-        e = MonsterEditor(self.root)
-        self.root.wait_window(e)
-        if e.result:
-            with self.state.lock:
-                self.state.monsters.append(e.result)
-            self.changed(refresh=False)
+        self._open_bestiary_detail(Monster(), is_new=True)
 
     def _edit_monster(self):
         idx = self._selected_monster_index()
         if idx is None:
             return
-        e = MonsterEditor(self.root, self.state.monsters[idx])
-        self.root.wait_window(e)
-        if e.result:
-            self.state.monsters[idx] = e.result
-        self.changed(refresh=False)
+        self._open_bestiary_detail(self.state.monsters[idx], is_new=False)
 
     def _del_monster(self):
         idx = self._selected_monster_index()
@@ -2624,6 +3686,7 @@ class MasterApp:
         with self.state.lock:
             del self.state.monsters[idx]
         self.changed(refresh=False)
+        self._refresh_bestiary_list()
 
     def _monster_to_map(self):
         idx = self._selected_monster_index()
@@ -2632,18 +3695,20 @@ class MasterApp:
         m = self.state.monsters[idx]
         self._add_to_map(m.name, m.token_image, m.hp, m.hp, m.id, "monster")
 
-    def _monster_to_combat(self):
-        idx = self._selected_monster_index()
-        if idx is None:
-            return
-        m = self.state.monsters[idx]
-        init = simpledialog.askinteger("Инициатива", "Инициатива для %s:" % m.name,
+    def _add_monster_to_combat(self, monster):
+        init = simpledialog.askinteger("Инициатива", "Инициатива для %s:" % monster.name,
                                        parent=self.root, initialvalue=0)
         if init is None:
             return
         with self.state.lock:
-            self.state.combatants.append(Combatant(m.name, init, m.hp, m.hp, "monster"))
+            self.state.combatants.append(Combatant(monster.name, init, monster.hp, monster.hp, "monster"))
         self.changed(refresh=False)
+
+    def _monster_to_combat(self):
+        idx = self._selected_monster_index()
+        if idx is None:
+            return
+        self._add_monster_to_combat(self.state.monsters[idx])
 
     # --------------------------------------------------------------- combat
     def _add_combatant(self):
@@ -2755,99 +3820,135 @@ class MasterApp:
             self.state.dice_log = self.state.dice_log[:100]
         self.changed(refresh=False)
 
-    # ---------------------------------------------------------------- music
+    # ---------------------------------------------------------------- music mixer
     def _add_track(self):
-        path = filedialog.askopenfilename(
-            title="Аудиофайл",
+        paths = ask_campaign_openfilenames(
+            title="Добавить аудиофайлы",
             filetypes=[("Аудио", "*.mp3 *.ogg *.wav *.m4a *.aac *.flac"),
                        ("Все файлы", "*.*")])
-        if not path:
+        if not paths:
             return
-        name = import_media(path)
-        if not name:
-            return
+        added = 0
         with self.state.lock:
-            self.state.music["tracks"].append(
-                {"name": os.path.basename(path), "path": name, "volume": 1.0})
-            if self.state.music["current"] is None:
-                self.state.music["current"] = 0
-        self._local_music_apply()
-        self.changed(refresh=False)
+            for path in paths:
+                name = import_media(path)
+                if name:
+                    self.state.music.setdefault("tracks", []).append(
+                        {"name": os.path.basename(path), "path": name, "volume": 1.0})
+                    added += 1
+        self.refresh_lists()
+        if added:
+            self.changed(refresh=False)
 
     def _del_track(self):
-        sel = self.music_list.curselection()
-        if not sel:
+        selected = list(self.music_list.curselection())
+        if not selected:
             return
-        i = sel[0]
-        with self.state.lock:
+        for i in reversed(selected):
+            channel = self._music_channels.pop(i, None)
+            if channel:
+                channel.stop()
+            self._music_sounds.pop(i, None)
             del self.state.music["tracks"][i]
-            cur = self.state.music["current"]
-            if cur is not None:
-                if not self.state.music["tracks"]:
-                    self.state.music["current"] = None
-                elif cur >= len(self.state.music["tracks"]):
-                    self.state.music["current"] = len(self.state.music["tracks"]) - 1
-        self._local_music_apply()
+        shift, sounds = {}, {}
+        for old_i, ch in self._music_channels.items():
+            shift[old_i - sum(1 for x in selected if x < old_i)] = ch
+        for old_i, snd in self._music_sounds.items():
+            sounds[old_i - sum(1 for x in selected if x < old_i)] = snd
+        self._music_channels, self._music_sounds = shift, sounds
+        self.refresh_lists()
         self.changed(refresh=False)
 
     def _music_play(self):
-        with self.state.lock:
-            if self.state.music["current"] is None and self.state.music["tracks"]:
-                self.state.music["current"] = 0
-            self.state.music["playing"] = True
-        self._local_music_apply()
-        self.changed(refresh=False)
-
-    def _music_pause(self):
-        with self.state.lock:
-            self.state.music["playing"] = False
-        self._local_music_apply()
-        self.changed(refresh=False)
-
-    def _music_next(self):
-        with self.state.lock:
-            tracks = self.state.music["tracks"]
-            if tracks:
-                cur = self.state.music["current"]
-                self.state.music["current"] = (0 if cur is None else (cur + 1) % len(tracks))
-                self.state.music["playing"] = True
-        self._local_music_apply()
-        self.changed(refresh=False)
-
-    def _music_set_volume(self):
-        with self.state.lock:
-            self.state.music["volume"] = float(self.music_vol.get())
-        self._local_music_apply()
-
-    def _local_music_apply(self):
         if not PYGAME_AVAILABLE:
+            messagebox.showerror("Микшер", "Не установлен pygame. Установите зависимости из requirements.txt.")
+            return
+        selected = list(self.music_list.curselection())
+        if not selected:
+            messagebox.showinfo("Микшер", "Выберите одну или несколько дорожек.")
             return
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init()
-            m = self.state.music
-            tracks = m["tracks"]
-            cur = m["current"]
-            if cur is not None and 0 <= cur < len(tracks):
-                path = os.path.join(UPLOADS_DIR, tracks[cur]["path"])
-                if not os.path.exists(path):
-                    return
-                if getattr(self, "_local_track", None) != path:
-                    pygame.mixer.music.load(path)
-                    self._local_track = path
-                vol = max(0.0, min(1.0, (m.get("volume", 0.7) or 0.7)
-                                   * (tracks[cur].get("volume", 1.0) or 1.0)))
-                pygame.mixer.music.set_volume(vol)
-                if m.get("playing"):
-                    if not pygame.mixer.music.get_busy():
-                        pygame.mixer.music.play(-1)
-                else:
-                    pygame.mixer.music.pause()
-            else:
-                pygame.mixer.music.stop()
-                self._local_track = None
-        except Exception:  # noqa: BLE001
-            pass
+            pygame.mixer.set_num_channels(max(32, pygame.mixer.get_num_channels()))
+            for i in selected:
+                if i in self._music_channels and self._music_channels[i].get_busy():
+                    continue
+                track = self.state.music["tracks"][i]
+                path = self._media_path(track["path"])
+                if not os.path.isfile(path):
+                    messagebox.showwarning("Микшер", "Файл не найден: " + track["name"])
+                    continue
+                sound = pygame.mixer.Sound(path)
+                channel = pygame.mixer.find_channel()
+                if channel is None:
+                    messagebox.showwarning("Микшер", "Недостаточно аудиоканалов для одновременного воспроизведения.")
+                    break
+                self._music_sounds[i] = sound
+                self._music_channels[i] = channel
+                channel.set_volume(self.music_vol.get() * float(track.get("volume", 1.0)))
+                channel.play(sound, loops=-1)
+            self._music_update_label()
+            self.refresh_lists()
+        except Exception as e:
+            messagebox.showerror("Ошибка микшера", str(e))
+
+    def _music_pause(self):
+        selected = list(self.music_list.curselection())
+        if not selected:
+            messagebox.showinfo("Микшер", "Выберите дорожки, которые нужно остановить.")
+            return
+        for i in selected:
+            channel = self._music_channels.pop(i, None)
+            if channel:
+                channel.stop()
+            self._music_sounds.pop(i, None)
+        self._music_update_label()
+        self.refresh_lists()
+
+    def _music_stop_all(self):
+        for channel in list(self._music_channels.values()):
+            try:
+                channel.stop()
+            except Exception:
+                pass
+        self._music_channels.clear()
+        self._music_sounds.clear()
+        self._music_update_label()
+        self.refresh_lists()
+
+    def _music_selection_changed(self, event=None):
+        selected = list(self.music_list.curselection())
+        if len(selected) == 1 and selected[0] < len(self.state.music["tracks"]):
+            self.music_track_vol.set(float(self.state.music["tracks"][selected[0]].get("volume", 1.0)))
+
+    def _music_track_volume_changed(self):
+        selected = list(self.music_list.curselection())
+        value = max(0.0, min(1.0, float(self.music_track_vol.get())))
+        for i in selected:
+            if i < len(self.state.music["tracks"]):
+                self.state.music["tracks"][i]["volume"] = value
+                channel = self._music_channels.get(i)
+                if channel:
+                    channel.set_volume(float(self.music_vol.get()) * value)
+
+    def _music_set_volume(self):
+        volume = max(0.0, min(1.0, float(self.music_vol.get())))
+        with self.state.lock:
+            self.state.music["volume"] = volume
+        for i, channel in list(self._music_channels.items()):
+            if i < len(self.state.music["tracks"]):
+                track = self.state.music["tracks"][i]
+                channel.set_volume(volume * float(track.get("volume", 1.0)))
+
+    def _music_update_label(self):
+        names = [self.state.music["tracks"][i]["name"]
+                 for i in sorted(self._music_channels)
+                 if i < len(self.state.music["tracks"])]
+        self.music_now.config(text="Активно: " + (", ".join(names) if names else "—"))
+
+    def _local_music_apply(self):
+        self._music_set_volume()
 
     # ---------------------------------------------------------------- notes
     def _load_notes_data(self):
@@ -2955,7 +4056,7 @@ class MasterApp:
                     name = import_media(paths[0])
                     if not name:
                         return
-                    with Image.open(os.path.join(UPLOADS_DIR, name)) as im:
+                    with Image.open(self._media_path(name)) as im:
                         width, height = im.size
                 else:
                     raise ValueError("В буфере нет изображения")
@@ -2963,8 +4064,8 @@ class MasterApp:
                 image = clip.convert("RGBA")
                 image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
                 name = "clipboard-%s.png" % uuid.uuid4().hex[:10]
-                os.makedirs(UPLOADS_DIR, exist_ok=True)
-                image.save(os.path.join(UPLOADS_DIR, name), "PNG")
+                os.makedirs(self.media_dir, exist_ok=True)
+                image.save(os.path.join(self.media_dir, name), "PNG")
                 width, height = image.size
             else:
                 raise ValueError("В буфере обмена нет изображения. Скопируй картинку и повтори.")

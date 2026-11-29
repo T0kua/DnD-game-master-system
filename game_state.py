@@ -227,7 +227,11 @@ class Monster:
         self.cr = ""
         self.traits = []
         self.actions = []
+        self.bonus_actions = []
+        self.reactions = []
         self.legendary = []
+        self.lair_actions = []
+        self.regional_effects = []
         self.notes = ""
         self.token_image = None
 
@@ -245,7 +249,12 @@ class Monster:
             "senses": list(self.senses), "languages": list(self.languages),
             "cr": self.cr,
             "traits": list(self.traits), "actions": list(self.actions),
-            "legendary": list(self.legendary), "notes": self.notes,
+            "bonus_actions": list(getattr(self, "bonus_actions", [])),
+            "reactions": list(getattr(self, "reactions", [])),
+            "legendary": list(self.legendary),
+            "lair_actions": list(getattr(self, "lair_actions", [])),
+            "regional_effects": list(getattr(self, "regional_effects", [])),
+            "notes": self.notes,
             "token_image": self.token_image,
         }
 
@@ -268,7 +277,11 @@ class Monster:
         m.cr = d.get("cr", "")
         m.traits = list(d.get("traits", []))
         m.actions = list(d.get("actions", []))
+        m.bonus_actions = list(d.get("bonus_actions", []))
+        m.reactions = list(d.get("reactions", []))
         m.legendary = list(d.get("legendary", []))
+        m.lair_actions = list(d.get("lair_actions", []))
+        m.regional_effects = list(d.get("regional_effects", []))
         m.notes = d.get("notes", "")
         m.token_image = d.get("token_image")
         return m
@@ -315,6 +328,9 @@ class Token:
         self.size = float(size)
         self.rotation = 0.0
         self.image = None
+        self.image_zoom = 1.0
+        self.image_offset_x = 0.5
+        self.image_offset_y = 0.5
         self.color = color
         self.hp = None
         self.max_hp = None
@@ -323,15 +339,20 @@ class Token:
         self.show_label = True
         self.linked_id = None
         self.linked_kind = None
+        # Status/effect rings are independent of combat tracker conditions.
+        self.effects = []
 
     def to_dict(self):
         return {"id": self.id, "name": self.name, "x": self.x, "y": self.y,
                 "size": self.size, "rotation": self.rotation,
-                "image": self.image, "color": self.color,
+                "image": self.image, "image_zoom": self.image_zoom,
+                "image_offset_x": self.image_offset_x,
+                "image_offset_y": self.image_offset_y, "color": self.color,
                 "hp": self.hp, "max_hp": self.max_hp,
                 "hidden": self.hidden, "visible": self.visible,
                 "show_label": self.show_label,
-                "linked_id": self.linked_id, "linked_kind": self.linked_kind}
+                "linked_id": self.linked_id, "linked_kind": self.linked_kind,
+                "effects": [dict(e) for e in getattr(self, "effects", [])]}
 
     @staticmethod
     def from_dict(d):
@@ -340,6 +361,9 @@ class Token:
         t.id = d.get("id", t.id)
         t.rotation = d.get("rotation", 0.0)
         t.image = d.get("image")
+        t.image_zoom = d.get("image_zoom", 1.0)
+        t.image_offset_x = d.get("image_offset_x", 0.5)
+        t.image_offset_y = d.get("image_offset_y", 0.5)
         t.hp = d.get("hp")
         t.max_hp = d.get("max_hp")
         t.hidden = d.get("hidden", False)
@@ -347,6 +371,7 @@ class Token:
         t.show_label = d.get("show_label", True)
         t.linked_id = d.get("linked_id")
         t.linked_kind = d.get("linked_kind")
+        t.effects = [dict(e) for e in d.get("effects", []) if isinstance(e, dict)]
         return t
 
 

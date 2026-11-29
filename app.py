@@ -293,19 +293,25 @@ def _main():
 
     root.deiconify()
 
+    # Каждый файл кампании получает собственную папку вложений рядом с JSON.
+    # Старые файлы в общей uploads/ также остаются доступны через /media.
+    campaign_media_dir = os.path.splitext(os.path.abspath(save_path))[0] + "_files"
+    os.makedirs(campaign_media_dir, exist_ok=True)
+    state.media_dir = campaign_media_dir
+
+    print("Открываю окно мастера…", flush=True)
+    app = MasterApp(state, root, args.port, save_path=save_path)
+
     print("Запускаю сервер: http://localhost:%d" % args.port, flush=True)
     server_thread = threading.Thread(
         target=start_server, args=(state, args.host, args.port), daemon=True)
     server_thread.start()
 
-    print("Открываю окно мастера…", flush=True)
-    app = MasterApp(state, root, args.port)
-
     def on_close():
         if not args.no_save:
             try:
-                state.save(save_path)
-                print("Сохранено в", save_path, flush=True)
+                state.save(app.save_path)
+                print("Сохранено в", app.save_path, flush=True)
             except Exception as e:  # noqa: BLE001
                 print("Ошибка сохранения:", e, flush=True)
         root.destroy()

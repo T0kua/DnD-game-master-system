@@ -3,8 +3,7 @@
 Routes:
   /                 landing with a list of personal character links
   /p/<token>        personal character sheet for one player
-  /map              fullscreen map projection (second screen / TV)
-  /api/state        full snapshot (used by /map and the landing page)
+  /api/state        full snapshot (used by the player landing page)
   /api/player/<t>   one character's payload (used by /p/<t>)
   /api/events       Server-Sent Events for instant updates
   /media/<file>     uploaded images / audio / video
@@ -32,10 +31,6 @@ def create_app(state: GameState) -> Flask:
     @app.route("/")
     def index():
         return render_template("index.html")
-
-    @app.route("/map")
-    def map_view():
-        return render_template("map.html")
 
     @app.route("/p/<token>")
     def player_sheet(token):
@@ -71,6 +66,13 @@ def create_app(state: GameState) -> Flask:
 
     @app.route("/media/<path:filename>")
     def media(filename):
+        # Campaign-specific attachments are preferred. Legacy shared uploads
+        # remain available so older campaign saves do not lose their media.
+        campaign_dir = getattr(state, "media_dir", None)
+        if campaign_dir:
+            candidate = os.path.join(campaign_dir, filename)
+            if os.path.isfile(candidate):
+                return send_from_directory(campaign_dir, filename)
         return send_from_directory(UPLOADS_DIR, filename)
 
     @app.after_request
